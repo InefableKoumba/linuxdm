@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LinuxDM
+GenericName=Download Manager
+Comment=Fast multi-connection download manager for Linux with browser integration
+Exec=/usr/bin/linuxdm-app %U
+Icon=linuxdm
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true
+StartupWMClass=linuxdm-app

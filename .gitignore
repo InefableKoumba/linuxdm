@@ -1,0 +1,12 @@
+/target
+/app/node_modules
+/app/dist
+/app/src-tauri/target
+/extension/node_modules
+/extension/dist
+*.part
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.log

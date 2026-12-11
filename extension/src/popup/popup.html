@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>LinuxDM</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <header class="head">
+      <div class="brand">
+        <img src="../../icons/icon-48.png" alt="" width="22" height="22" />
+        <h1>LinuxDM</h1>
+      </div>
+      <label class="toggle">
+        <input id="capture-toggle" type="checkbox" />
+        <span>Capture</span>
+      </label>
+    </header>
+
+    <main class="content">
+      <div id="status-card" class="status-card">
+        <span id="status-dot" class="dot"></span>
+        <div>
+          <div id="status-title" class="status-title">Checking connection…</div>
+          <div id="status-detail" class="status-detail"></div>
+        </div>
+      </div>
+
+      <section id="media-section" class="media" hidden>
+        <h2>Videos on this page</h2>
+        <div id="media-list" class="media-list"></div>
+        <div id="media-status" class="media-status"></div>
+      </section>
+
+      <p class="hint">
+        Tip: hold <kbd>Alt</kbd> while clicking a link to download with the browser instead.
+      </p>
+    </main>
+
+    <footer class="foot">
+      <button id="recheck-btn" type="button" class="btn">Refresh Status</button>
+      <button id="options-btn" type="button" class="btn primary">Capture Rules</button>
+    </footer>
+
+    <script type="module" src="./popup.ts"></script>
+  </body>
+</html>

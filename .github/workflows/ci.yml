@@ -1,0 +1,46 @@
+name: LinuxDM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-core-and-app:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev librsvg2-dev libssl-dev
+      - name: Build Tauri frontend
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+      - name: Run Rust workspace unit & integration tests
+        run: cargo test --workspace -- --nocapture
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Build .deb package
+        run: bash packaging/deb/build-deb.sh 1.0.0
+
+  browser-extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install, lint, test, and build MV3 extension
+        working-directory: extension
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build

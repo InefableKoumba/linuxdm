@@ -1,0 +1,35 @@
+# Maintainer: LinuxDM Contributors <maintainers@linuxdm.org>
+pkgname=linuxdm
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Fast multi-connection download manager for Linux with browser integration"
+arch=('x86_64' 'aarch64')
+url="https://github.com/linuxdm/linuxdm"
+license=('MIT' 'Apache-2.0')
+depends=('webkit2gtk-4.1' 'gtk3' 'dbus')
+optdepends=('ffmpeg: merge separate video/audio tracks of HLS/DASH streams'
+            'yt-dlp: download videos from sites such as YouTube')
+makedepends=('cargo' 'nodejs' 'npm')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/linuxdm/linuxdm/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  (cd app && npm ci && npm run build)
+  cargo build --release --workspace
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 target/release/linuxdm-app "$pkgdir/usr/bin/linuxdm-app"
+  install -Dm755 target/release/linuxdm "$pkgdir/usr/bin/linuxdm"
+  install -Dm755 target/release/linuxdm-host "$pkgdir/usr/bin/linuxdm-host"
+  install -Dm644 packaging/linuxdm.desktop "$pkgdir/usr/share/applications/linuxdm.desktop"
+  install -Dm644 app/src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/linuxdm.png"
+  install -Dm644 packaging/native-messaging/com.linuxdm.host.chromium.json \
+    "$pkgdir/etc/opt/chrome/native-messaging-hosts/com.linuxdm.host.json"
+  install -Dm644 packaging/native-messaging/com.linuxdm.host.chromium.json \
+    "$pkgdir/etc/chromium/native-messaging-hosts/com.linuxdm.host.json"
+  install -Dm644 packaging/native-messaging/com.linuxdm.host.firefox.json \
+    "$pkgdir/usr/lib/mozilla/native-messaging-hosts/com.linuxdm.host.json"
+}

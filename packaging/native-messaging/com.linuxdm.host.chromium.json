@@ -1,0 +1,9 @@
+{
+  "name": "com.linuxdm.host",
+  "description": "LinuxDM browser integration",
+  "path": "/usr/bin/linuxdm-host",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://egjbcmpjnhmbnibklgmnpaldoodoacmd/"
+  ]
+}

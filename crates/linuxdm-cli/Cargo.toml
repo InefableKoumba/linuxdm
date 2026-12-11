@@ -1,0 +1,18 @@
+[package]
+name = "linuxdm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "LinuxDM CLI, headless daemon, and --native-host relay"
+
+[[bin]]
+name = "linuxdm"
+path = "src/main.rs"
+
+[dependencies]
+linuxdm-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

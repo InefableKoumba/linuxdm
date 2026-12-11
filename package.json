@@ -1,0 +1,31 @@
+{
+  "name": "linuxdm",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Quick build/run commands for the LinuxDM workspace (run with `bun run <script>`)",
+  "scripts": {
+    "setup": "cd app && bun install && cd ../extension && bun install",
+
+    "build": "bun run build:ui && bun run build:ext && bun run build:rust",
+    "build:release": "bun run build:ui && bun run build:ext && cargo build --release --workspace",
+    "build:ui": "cd app && bun run build",
+    "build:ext": "cd extension && bun run build",
+    "build:rust": "cargo build --workspace",
+
+    "start": "bun run build:ui && cargo run -p linuxdm-app",
+    "start:release": "bun run build:release && ./target/release/linuxdm-app",
+    "dev": "sh -c 'cd app && bun run dev & VITE=$!; trap \"kill $VITE 2>/dev/null\" EXIT INT TERM; sleep 2; cargo run -p linuxdm-app --no-default-features'",
+    "daemon": "cargo run -p linuxdm-cli -- daemon",
+    "cli": "cargo run -q -p linuxdm-cli --",
+    "install-host": "cargo run -p linuxdm-cli -- install-host",
+
+    "test": "bun run test:rust && bun run test:ext",
+    "test:rust": "cargo test --workspace",
+    "test:ext": "cd extension && bun run test",
+    "lint": "cd app && bunx tsc --noEmit && cd ../extension && bunx tsc --noEmit && cd .. && cargo clippy --workspace",
+
+    "package:deb": "bash packaging/deb/build-deb.sh",
+
+    "clean": "cargo clean && rm -rf app/dist extension/dist"
+  }
+}
