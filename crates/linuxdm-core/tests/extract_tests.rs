@@ -220,3 +220,63 @@ async fn page_download_through_ytdlp_formats() {
     let err = mgr.probe_stream(page, None, None, None, HashMap::new()).await.unwrap_err();
     assert!(err.to_string().contains("Install yt-dlp"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_ytdlp_installer_verifies_sha256_and_executes() {
+    use sha2::{Digest, Sha256};
+
+    let release_dir = tempfile::tempdir().unwrap();
+    let script_body = b"#!/bin/sh\necho '2026.12.16'\n";
+    let good_hash = hex::encode(Sha256::digest(script_body));
+    std::fs::write(release_dir.path().join("yt-dlp_linux"), script_body).unwrap();
+    std::fs::write(
+        release_dir.path().join("SHA2-256SUMS"),
+        format!("{good_hash}  yt-dlp_linux\n"),
+    )
+    .unwrap();
+
+    let root = release_dir.path().to_path_buf();
+    let app = Router::new().route(
+        "/:name",
+        axum::routing::get(move |AxPath(name): AxPath<String>| {
+            let root = root.clone();
+            async move {
+                match std::fs::read(root.join(&name)) {
+                    Ok(bytes) => Response::builder().status(StatusCode::OK).body(Body::from(bytes)).unwrap(),
+                    Err(_) => Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap(),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let install_dir = tempfile::tempdir().unwrap();
+    let dest = install_dir.path().join("bin/yt-dlp");
+    let base = format!("http://{addr}");
+
+    // 1. Valid checksum: installs atomically, sets +x, and smoke-tests `--version`.
+    let version = linuxdm_core::extract::install_ytdlp_from_base_url(&client, &base, &dest, "yt-dlp_linux")
+        .await
+        .unwrap();
+    assert_eq!(version, "2026.12.16");
+    assert!(dest.is_file());
+    let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+    assert_eq!(mode & 0o111, 0o111);
+
+    // 2. Tampered checksum: rejected before replacing the installed file.
+    let bad_hash = "0".repeat(64);
+    std::fs::write(
+        release_dir.path().join("SHA2-256SUMS"),
+        format!("{bad_hash}  yt-dlp_linux\n"),
+    )
+    .unwrap();
+    let bad_dest = install_dir.path().join("bin/yt-dlp-bad");
+    let err = linuxdm_core::extract::install_ytdlp_from_base_url(&client, &base, &bad_dest, "yt-dlp_linux")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("checksum"), "{err}");
+    assert!(!bad_dest.exists());
+}

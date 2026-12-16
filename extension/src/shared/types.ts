@@ -111,6 +111,7 @@ export interface NativeProbeStreamMessage {
   v: number;
   type: "probe_stream";
   url: string;
+  kind?: "hls" | "dash";
   referrer?: string;
   cookies?: string;
   userAgent: string;
@@ -129,6 +130,11 @@ export interface NativeAddBatchMessage {
 export interface NativePingMessage {
   v: number;
   type: "ping";
+}
+
+export interface NativeInstallYtdlpMessage {
+  v: number;
+  type: "install_ytdlp";
 }
 
 export interface NativeResponse {

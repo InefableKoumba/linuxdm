@@ -1466,29 +1466,187 @@ fn record(shared: &Shared<'_>, err: LinuxDmError) {
     shared.stop.store(true, Ordering::Relaxed);
 }
 
+/// Maximum leading wrapper/decoy image size (e.g. full-resolution JPEG/PNG) scanned per chunk
+/// when locating an embedded MPEG-TS stream.
+const MAX_DECOY_HEADER_SCAN: usize = 4 * 1024 * 1024;
+/// Minimum consecutive 188-byte-aligned MPEG-TS sync bytes (`0x47`) required to avoid false
+/// positives inside compressed decoy image payloads.
+const MIN_TS_SYNC_PACKETS: usize = 6;
+const TS_PACKET_SIZE: usize = 188;
+
 /// Media container of a joined track, sniffed from its first bytes.
 fn sniff_extension(path: &Path) -> &'static str {
-    let mut head = [0u8; 12];
+    let mut head = [0u8; 576];
     let n = std::fs::File::open(path)
-        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .and_then(|mut f| read_up_to(&mut f, &mut head))
         .unwrap_or(0);
     let head = &head[..n];
-    if head.first() == Some(&0x47) {
+    if is_native_mpegts_head(head) {
         "ts"
     } else if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         "webm"
-    } else if head.starts_with(b"ID3") || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xF0 == 0xF0) {
+    } else if head.starts_with(b"ID3")
+        || (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xF0) == 0xF0)
+    {
         "aac"
     } else {
         "mp4"
     }
 }
 
+fn read_up_to(reader: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn is_native_mpegts_head(buf: &[u8]) -> bool {
+    if buf.first() != Some(&0x47) || buf.starts_with(b"GIF8") {
+        return false;
+    }
+    let checks = ((buf.len().saturating_sub(1)) / TS_PACKET_SIZE + 1).min(3);
+    (0..checks).all(|k| buf[k * TS_PACKET_SIZE] == 0x47)
+}
+
+fn is_known_non_ts_container(buf: &[u8]) -> bool {
+    let is_iso_bmff_media = buf.len() >= 8
+        && match &buf[4..8] {
+            b"styp" | b"moof" | b"moov" | b"sidx" | b"emsg" => true,
+            // Exclude still-image ISO BMFF brands (AVIF/HEIF) in case a CDN uses them as decoys.
+            b"ftyp" => {
+                buf.len() < 12
+                    || !matches!(&buf[8..12], b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1")
+            }
+            _ => false,
+        };
+    buf.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) // EBML / WebM / Matroska
+        || buf.starts_with(b"ID3")
+        || (buf.len() >= 2 && buf[0] == 0xFF && (buf[1] & 0xF0) == 0xF0) // ADTS AAC
+        || is_iso_bmff_media
+}
+
+fn has_ts_sync_run(buf: &[u8], offset: usize, packets: usize) -> bool {
+    if packets == 0 || offset >= buf.len() || buf[offset..].starts_with(b"GIF8") {
+        return false;
+    }
+    // Reject solid runs of 0x47 (e.g. uncompressed padding / image data); valid TS headers cannot
+    // have byte 3 == 0x47 because adaptation_field_control == 0b00 is reserved.
+    if buf.get(offset..offset + 8).is_some_and(|w| w.iter().all(|&b| b == 0x47)) {
+        return false;
+    }
+    let Some(last) = offset.checked_add((packets - 1) * TS_PACKET_SIZE) else {
+        return false;
+    };
+    last < buf.len() && (0..packets).all(|k| buf[offset + k * TS_PACKET_SIZE] == 0x47)
+}
+
+/// If a CDN prepended a fake image/wrapper header (e.g. JPEG, PNG, GIF, WebP) before MPEG-TS
+/// packets, locate the start offset of the 188-byte-aligned MPEG-TS stream.
+///
+/// `total_chunk_len` is the full byte length of the segment file on disk; when provided, offsets
+/// where `(total_chunk_len - offset) % 188 == 0` are strongly preferred so random `0x47` runs
+/// inside decoy JPEG/PNG scan data are never mistaken for the TS start.
+fn mpegts_payload_offset(buf: &[u8], total_chunk_len: Option<u64>) -> usize {
+    if is_native_mpegts_head(buf) || is_known_non_ts_container(buf) {
+        return 0;
+    }
+    if buf.len() < TS_PACKET_SIZE * 2 + 1 {
+        return 0;
+    }
+
+    // Pass 1: Prefer an offset whose remaining chunk length is an exact multiple of 188 bytes.
+    // Stepping by TS_PACKET_SIZE visits only aligned candidates (188x faster on large decoys).
+    if let Some(total_len) = total_chunk_len.filter(|&len| len >= buf.len() as u64) {
+        let at_eof = buf.len() as u64 == total_len;
+        let max_i = buf
+            .len()
+            .saturating_sub(2 * TS_PACKET_SIZE + 1)
+            .min(MAX_DECOY_HEADER_SCAN);
+        let rem = (total_len % TS_PACKET_SIZE as u64) as usize;
+        let mut i = if rem == 0 { TS_PACKET_SIZE } else { rem };
+        while i <= max_i {
+            let syncs_fit = (buf.len() - 1 - i) / TS_PACKET_SIZE + 1;
+            let req = if syncs_fit >= MIN_TS_SYNC_PACKETS {
+                MIN_TS_SYNC_PACKETS
+            } else if at_eof && syncs_fit >= 3 {
+                syncs_fit
+            } else {
+                break;
+            };
+            if buf[i] == 0x47 && has_ts_sync_run(buf, i, req) {
+                return i;
+            }
+            i += TS_PACKET_SIZE;
+        }
+    }
+
+    // Pass 2: Fallback (e.g. trailing padding after TS payload) requiring strict consecutive syncs.
+    let avail_packets = buf.len() / TS_PACKET_SIZE;
+    let strict_packets = avail_packets.clamp(3, MIN_TS_SYNC_PACKETS);
+    let max_start = buf
+        .len()
+        .saturating_sub((strict_packets - 1) * TS_PACKET_SIZE + 1)
+        .min(MAX_DECOY_HEADER_SCAN);
+    for i in 1..=max_start {
+        if buf[i] == 0x47 && has_ts_sync_run(buf, i, strict_packets) {
+            return i;
+        }
+    }
+    0
+}
+
 fn join_track(work_dir: &Path, track: &Track) -> Result<PathBuf> {
     let out = work_dir.join(format!("{}.joined", track.name));
     let mut file = std::fs::File::create(&out).map_err(io_err)?;
+    let mut fast_probe = [0u8; 4096];
+    let mut deep_probe: Vec<u8> = Vec::new();
+
     for i in 0..track.chunks.len() {
-        let mut part = std::fs::File::open(chunk_path(work_dir, track, i))?;
+        let path = chunk_path(work_dir, track, i);
+        let total_len = std::fs::metadata(&path).ok().map(|m| m.len());
+        let mut part = std::fs::File::open(&path)?;
+        let n = read_up_to(&mut part, &mut fast_probe)?;
+        let head = &fast_probe[..n];
+
+        if is_native_mpegts_head(head) || is_known_non_ts_container(head) {
+            file.write_all(head).map_err(io_err)?;
+            std::io::copy(&mut part, &mut file).map_err(io_err)?;
+            continue;
+        }
+
+        // Non-native header (e.g. decoy JPEG/PNG/GIF): check fast 4 KiB window first, then
+        // expand up to MAX_DECOY_HEADER_SCAN so full-resolution decoy images are stripped cleanly.
+        let mut skip = mpegts_payload_offset(head, total_len);
+        if skip > 0 {
+            file.write_all(&head[skip..]).map_err(io_err)?;
+            std::io::copy(&mut part, &mut file).map_err(io_err)?;
+            continue;
+        }
+
+        // Read up to MAX_DECOY_HEADER_SCAN + enough tail for sync verification.
+        let want = (MAX_DECOY_HEADER_SCAN + MIN_TS_SYNC_PACKETS * TS_PACKET_SIZE)
+            .min(total_len.and_then(|l| usize::try_from(l).ok()).unwrap_or(usize::MAX));
+        if want > n {
+            deep_probe.clear();
+            deep_probe.reserve(want);
+            deep_probe.extend_from_slice(head);
+            deep_probe.resize(want, 0);
+            let extra = read_up_to(&mut part, &mut deep_probe[n..])?;
+            deep_probe.truncate(n + extra);
+            skip = mpegts_payload_offset(&deep_probe, total_len);
+            if skip < deep_probe.len() {
+                file.write_all(&deep_probe[skip..]).map_err(io_err)?;
+            }
+        } else {
+            file.write_all(head).map_err(io_err)?;
+        }
         std::io::copy(&mut part, &mut file).map_err(io_err)?;
     }
     file.flush().map_err(io_err)?;
@@ -1514,6 +1672,9 @@ async fn ffmpeg_merge(
         let mut cmd = tokio::process::Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
         for input in inputs {
+            if sniff_extension(input) == "ts" {
+                cmd.args(["-f", "mpegts"]);
+            }
             cmd.arg("-i").arg(input);
         }
         if inputs.len() == 2 {
@@ -1933,5 +2094,131 @@ mod tests {
         let plain = b"hello stream segment".to_vec();
         let enc = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(&plain);
         assert_eq!(decrypt_aes128(&enc, &key, &iv).unwrap(), plain);
+    }
+
+    fn make_ts_packets(count: usize, fill: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(count * TS_PACKET_SIZE);
+        for _ in 0..count {
+            out.push(0x47);
+            out.extend(std::iter::repeat_n(fill, TS_PACKET_SIZE - 1));
+        }
+        out
+    }
+
+    #[test]
+    fn strips_disguised_png_header_before_mpegts() {
+        let mut disguised = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        disguised.resize(64, 0x00);
+        disguised.extend_from_slice(&make_ts_packets(3, 0xAA));
+        assert_eq!(mpegts_payload_offset(&disguised, Some(disguised.len() as u64)), 64);
+        assert_eq!(mpegts_payload_offset(&disguised, None), 64);
+
+        // Native TS and non-TS media containers must never be trimmed
+        let native_ts = &disguised[64..];
+        assert_eq!(mpegts_payload_offset(native_ts, Some(native_ts.len() as u64)), 0);
+        let fmp4 = b"\x00\x00\x00\x18ftypiso5\x00\x00\x00\x00";
+        assert_eq!(mpegts_payload_offset(fmp4, Some(fmp4.len() as u64)), 0);
+        let webm = [0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
+        assert_eq!(mpegts_payload_offset(&webm, Some(webm.len() as u64)), 0);
+        let id3 = b"ID3\x04\x00\x00\x00\x00\x00\x00";
+        assert_eq!(mpegts_payload_offset(id3, Some(id3.len() as u64)), 0);
+        let adts = [0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC];
+        assert_eq!(mpegts_payload_offset(&adts, Some(adts.len() as u64)), 0);
+    }
+
+    #[test]
+    fn strips_gif_decoy_header_starting_with_0x47() {
+        // GIF89a begins with 'G' (0x47), matching the MPEG-TS sync byte.
+        for decoy_len in [128usize, TS_PACKET_SIZE, 512] {
+            let mut disguised = b"GIF89a".to_vec();
+            disguised.resize(decoy_len, 0x11);
+            disguised.extend_from_slice(&make_ts_packets(6, 0xBB));
+            assert!(!is_native_mpegts_head(&disguised));
+            assert_eq!(
+                mpegts_payload_offset(&disguised, Some(disguised.len() as u64)),
+                decoy_len
+            );
+        }
+    }
+
+    #[test]
+    fn strips_large_jpeg_decoy_ignoring_false_sync_coincidence() {
+        // Simulate a ~200 KiB full-resolution decoy JPEG with:
+        // 1) a false 3-packet 0x47 coincidence at offset 107, and
+        // 2) a solid run of 0x47 bytes inside the image body.
+        let decoy_len = 200_003usize;
+        let mut buf = vec![0x22u8; decoy_len];
+        buf[0] = 0xFF;
+        buf[1] = 0xD8;
+        buf[2] = 0xFF;
+        buf[3] = 0xFE;
+        for k in 0..3 {
+            buf[107 + k * TS_PACKET_SIZE] = 0x47;
+        }
+        for b in &mut buf[10_000..11_500] {
+            *b = 0x47;
+        }
+        buf[decoy_len - 2] = 0xFF;
+        buf[decoy_len - 1] = 0xD9;
+        buf.extend_from_slice(&make_ts_packets(10, 0xCC));
+
+        assert_eq!(mpegts_payload_offset(&buf, Some(buf.len() as u64)), decoy_len);
+        assert_eq!(mpegts_payload_offset(&buf, None), decoy_len);
+    }
+
+    #[test]
+    fn strips_large_jpeg_decoy_before_short_final_ts_segment() {
+        let decoy_len = 200_003usize;
+        let mut buf = vec![0x33u8; decoy_len];
+        buf[0] = 0xFF;
+        buf[1] = 0xD8;
+        buf[decoy_len - 2] = 0xFF;
+        buf[decoy_len - 1] = 0xD9;
+        buf.extend_from_slice(&make_ts_packets(3, 0xDD));
+
+        assert_eq!(mpegts_payload_offset(&buf, Some(buf.len() as u64)), decoy_len);
+    }
+
+    #[test]
+    fn join_track_strips_large_decoy_headers_across_multiple_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_chunk = |header: &[u8], header_len: usize, packets: usize, fill: u8| {
+            let mut data = vec![0x55u8; header_len];
+            data[..header.len()].copy_from_slice(header);
+            data.extend_from_slice(&make_ts_packets(packets, fill));
+            data
+        };
+        let chunks_data = [
+            make_chunk(&[0xFF, 0xD8, 0xFF, 0xFE], 180_123, 8, 0xA1),
+            make_chunk(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], 250_000, 10, 0xB2),
+            make_chunk(b"GIF89a", 500, 4, 0xC3),
+        ];
+        let track = Track {
+            name: "video",
+            chunks: chunks_data
+                .iter()
+                .enumerate()
+                .map(|(i, _)| Chunk {
+                    url: format!("https://cdn.example.com/seg_{i}.jpg"),
+                    range: None,
+                    key: None,
+                    is_init: false,
+                })
+                .collect(),
+            headers: HashMap::new(),
+        };
+        for (i, bytes) in chunks_data.iter().enumerate() {
+            std::fs::write(chunk_path(dir.path(), &track, i), bytes).unwrap();
+        }
+
+        let joined_path = join_track(dir.path(), &track).unwrap();
+        let joined = std::fs::read(&joined_path).unwrap();
+        assert_eq!(joined.len(), (8 + 10 + 4) * TS_PACKET_SIZE);
+        assert_eq!(sniff_extension(&joined_path), "ts");
+        let (packets, remainder) = joined.as_chunks::<TS_PACKET_SIZE>();
+        assert!(remainder.is_empty());
+        for pkt in packets {
+            assert_eq!(pkt[0], 0x47);
+        }
     }
 }

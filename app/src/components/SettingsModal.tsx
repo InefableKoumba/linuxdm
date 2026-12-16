@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
+import { Download as DownloadIcon, Info, Upload } from "lucide-react";
 import { api } from "../api";
+import { DEMO_BROWSER_HOSTS, isDemoPreviewMode } from "../previewData";
 import type {
   AppSettings,
   BrowserHostStatus,
   FileConflictPolicy,
   ProxyMode,
+  YtdlpStatus,
 } from "../types";
 import { ModalDialog } from "./ModalDialog";
 
@@ -28,6 +31,8 @@ export function SettingsModal({
   const [tab, setTab] = useState<TabKey>("general");
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [hosts, setHosts] = useState<BrowserHostStatus[]>([]);
+  const [ytdlp, setYtdlp] = useState<YtdlpStatus | null>(null);
+  const [installingYtdlp, setInstallingYtdlp] = useState(false);
   const [extIdInput, setExtIdInput] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [importJson, setImportJson] = useState("");
@@ -36,12 +41,48 @@ export function SettingsModal({
     if (!open) return;
     setDraft(settings);
     setStatusMsg(null);
-    api.getBrowserHosts().then(setHosts).catch(() => {});
+    api
+      .getBrowserHosts()
+      .then(setHosts)
+      .catch(() => {
+        if (isDemoPreviewMode()) setHosts(DEMO_BROWSER_HOSTS);
+      });
+    api
+      .getYtdlpStatus()
+      .then(setYtdlp)
+      .catch(() => {
+        if (isDemoPreviewMode()) {
+          setYtdlp({
+            available: true,
+            managed: true,
+            path: "~/.local/share/linuxdm/bin/yt-dlp",
+            version: "2026.12.01",
+            js_runtime: "node",
+            ffmpeg_available: true,
+          });
+        }
+      });
   }, [open, settings]);
 
   const handleSave = async () => {
     await onSave(draft);
     onClose();
+  };
+
+  const handleInstallYtdlp = async () => {
+    setInstallingYtdlp(true);
+    setStatusMsg(null);
+    try {
+      const updated = await api.installYtdlp();
+      setYtdlp(updated);
+      setStatusMsg(
+        `Installed verified yt-dlp${updated.version ? ` ${updated.version}` : ""} for YouTube & web video downloads.`,
+      );
+    } catch (e) {
+      setStatusMsg(`yt-dlp install failed: ${String(e)}`);
+    } finally {
+      setInstallingYtdlp(false);
+    }
   };
 
   const handleInstallHost = async (browserIds: string[]) => {
@@ -54,7 +95,9 @@ export function SettingsModal({
       const written = await api.installBrowserHosts(browserIds, extIds);
       const refreshed = await api.getBrowserHosts();
       setHosts(refreshed);
-      setStatusMsg(`Installed ${written.length} native host manifest(s).`);
+      setStatusMsg(
+        `Installed ${written.length} native host ${written.length === 1 ? "manifest" : "manifests"}.`,
+      );
     } catch (e) {
       setStatusMsg(`Error: ${String(e)}`);
     }
@@ -80,7 +123,9 @@ export function SettingsModal({
     if (!importJson.trim()) return;
     try {
       const count = await api.importBundle(importJson);
-      setStatusMsg(`Imported settings and ${count} download(s).`);
+      setStatusMsg(
+        `Imported settings and ${count} ${count === 1 ? "download" : "downloads"}.`,
+      );
       onImported();
     } catch (e) {
       setStatusMsg(`Import failed: ${String(e)}`);
@@ -98,13 +143,13 @@ export function SettingsModal({
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="btn btn-primary" autoFocus onClick={handleSave}>
+          <button type="button" className="btn btn-primary" autoFocus onClick={() => void handleSave()}>
             Save Settings
           </button>
         </>
       }
     >
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="tablist" aria-label="Settings sections">
         {(
           [
             ["general", "General"],
@@ -127,7 +172,12 @@ export function SettingsModal({
         ))}
       </div>
 
-      {statusMsg && <div className="notice-box info">{statusMsg}</div>}
+      {statusMsg && (
+        <div className="notice-box info" role="status">
+          <Info size={15} aria-hidden="true" />
+          <span>{statusMsg}</span>
+        </div>
+      )}
 
       {tab === "general" && (
         <div className="form-grid">
@@ -196,53 +246,56 @@ export function SettingsModal({
       )}
 
       {tab === "folders" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="stack-col">
           <div className="field">
             <label htmlFor="set-default-dir">Default Download Folder</label>
             <input
               id="set-default-dir"
+              className="mono"
               value={draft.default_save_dir}
               onChange={(e) => setDraft({ ...draft, default_save_dir: e.target.value })}
             />
           </div>
-          {draft.category_rules.map((rule, idx) => (
-            <div
-              key={rule.category}
-              style={{
-                display: "grid",
-                gridTemplateColumns: "110px 1fr 1fr",
-                gap: 8,
-                alignItems: "center",
-              }}
-            >
-              <strong style={{ textTransform: "capitalize" }}>{rule.category}</strong>
-              <input
-                aria-label={`${rule.category} folder`}
-                value={rule.folder}
-                onChange={(e) => {
-                  const rules = [...draft.category_rules];
-                  rules[idx] = { ...rule, folder: e.target.value };
-                  setDraft({ ...draft, category_rules: rules });
-                }}
-              />
-              <input
-                aria-label={`${rule.category} extensions`}
-                placeholder="zip, tar, gz"
-                value={rule.extensions.join(", ")}
-                onChange={(e) => {
-                  const rules = [...draft.category_rules];
-                  rules[idx] = {
-                    ...rule,
-                    extensions: e.target.value
-                      .split(",")
-                      .map((s) => s.trim().toLowerCase().replace(/^\./, ""))
-                      .filter(Boolean),
-                  };
-                  setDraft({ ...draft, category_rules: rules });
-                }}
-              />
+
+          {draft.category_rules.length > 0 && (
+            <div className="stack-col">
+              <div className="category-rule-header">
+                <span>Category</span>
+                <span>Target Folder</span>
+                <span>File Extensions</span>
+              </div>
+              {draft.category_rules.map((rule, idx) => (
+                <div key={rule.category} className="category-rule-row">
+                  <span className="category-rule-name">{rule.category}</span>
+                  <input
+                    aria-label={`${rule.category} folder`}
+                    value={rule.folder}
+                    onChange={(e) => {
+                      const rules = [...draft.category_rules];
+                      rules[idx] = { ...rule, folder: e.target.value };
+                      setDraft({ ...draft, category_rules: rules });
+                    }}
+                  />
+                  <input
+                    aria-label={`${rule.category} extensions`}
+                    placeholder="zip, tar, gz"
+                    value={rule.extensions.join(", ")}
+                    onChange={(e) => {
+                      const rules = [...draft.category_rules];
+                      rules[idx] = {
+                        ...rule,
+                        extensions: e.target.value
+                          .split(",")
+                          .map((s) => s.trim().toLowerCase().replace(/^\./, ""))
+                          .filter(Boolean),
+                      };
+                      setDraft({ ...draft, category_rules: rules });
+                    }}
+                  />
+                </div>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       )}
 
@@ -252,6 +305,7 @@ export function SettingsModal({
             <label htmlFor="set-conns">Default Connections per Download (1–32)</label>
             <input
               id="set-conns"
+              className="tabular"
               type="number"
               min={1}
               max={32}
@@ -268,6 +322,7 @@ export function SettingsModal({
             <label htmlFor="set-parallel">Max Simultaneous Downloads</label>
             <input
               id="set-parallel"
+              className="tabular"
               type="number"
               min={1}
               max={20}
@@ -275,7 +330,10 @@ export function SettingsModal({
               onChange={(e) =>
                 setDraft({
                   ...draft,
-                  max_simultaneous_downloads: Math.max(1, Math.min(20, Number(e.target.value) || 3)),
+                  max_simultaneous_downloads: Math.max(
+                    1,
+                    Math.min(20, Number(e.target.value) || 3),
+                  ),
                 })
               }
             />
@@ -284,13 +342,17 @@ export function SettingsModal({
             <label htmlFor="set-speed">Global Speed Limit (KiB/s, blank = unlimited)</label>
             <input
               id="set-speed"
+              className="tabular"
               type="number"
               min={0}
               placeholder="Unlimited"
               value={draft.global_speed_limit ? Math.round(draft.global_speed_limit / 1024) : ""}
               onChange={(e) => {
                 const v = Number(e.target.value);
-                setDraft({ ...draft, global_speed_limit: v > 0 ? Math.round(v * 1024) : null });
+                setDraft({
+                  ...draft,
+                  global_speed_limit: v > 0 ? Math.round(v * 1024) : null,
+                });
               }}
             />
           </div>
@@ -298,6 +360,7 @@ export function SettingsModal({
             <label htmlFor="set-retries">Max Retries per Segment</label>
             <input
               id="set-retries"
+              className="tabular"
               type="number"
               min={1}
               max={50}
@@ -331,6 +394,7 @@ export function SettingsModal({
             <label htmlFor="set-proxy-url">Proxy URL</label>
             <input
               id="set-proxy-url"
+              className="mono"
               disabled={draft.proxy.mode !== "manual"}
               placeholder="socks5://127.0.0.1:1080"
               value={draft.proxy.url ?? ""}
@@ -346,14 +410,53 @@ export function SettingsModal({
       )}
 
       {tab === "browsers" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
-            <div className="field" style={{ flex: 1 }}>
+        <div className="stack-col">
+          <div className="browser-host-row">
+            <div className="browser-host-main">
+              <div className="browser-host-head">
+                <strong>Video Extractor (yt-dlp)</strong>
+                <span
+                  className={`status-tag ${ytdlp?.available ? "status-finished" : "status-paused"}`}
+                >
+                  {ytdlp?.available
+                    ? `${ytdlp.managed ? "Managed" : "System"}${ytdlp.version ? ` • ${ytdlp.version}` : ""}`
+                    : "Not installed"}
+                </span>
+              </div>
+              <span className="browser-host-meta">
+                Enables YouTube &amp; 1,000+ video sites
+                {ytdlp
+                  ? ` • JS runtime: ${ytdlp.js_runtime ?? "none"} • ffmpeg: ${ytdlp.ffmpeg_available ? "ready" : "missing"}`
+                  : ""}
+              </span>
+              {ytdlp && !ytdlp.js_runtime && (
+                <span className="browser-host-warn">
+                  Install Deno or Node.js so YouTube JS challenges work for all qualities.
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn btn-compact"
+              disabled={installingYtdlp}
+              onClick={() => void handleInstallYtdlp()}
+            >
+              {installingYtdlp
+                ? "Installing…"
+                : ytdlp?.available
+                  ? "Update yt-dlp"
+                  : "Install yt-dlp"}
+            </button>
+          </div>
+
+          <div className="browser-install-bar">
+            <div className="field">
               <label htmlFor="set-ext-id">
-                Chrome Extension ID(s) (optional, comma-separated for unpacked dev builds)
+                Chrome Extension ID(s) (optional, comma-separated for unpacked builds)
               </label>
               <input
                 id="set-ext-id"
+                className="mono"
                 placeholder="Leave blank for default published extension ID"
                 value={extIdInput}
                 onChange={(e) => setExtIdInput(e.target.value)}
@@ -361,48 +464,35 @@ export function SettingsModal({
             </div>
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={() => handleInstallHost([])}
+              className="btn"
+              onClick={() => void handleInstallHost([])}
             >
-              Install / Repair All Detected
+              Install / Repair All
             </button>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div className="stack-col">
             {hosts.map((b) => {
               const installed = b.installed_user || b.installed_system;
               return (
-                <div
-                  key={b.id}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    padding: "8px 10px",
-                    border: "1px solid var(--border)",
-                    borderRadius: 6,
-                    background: "var(--bg-window)",
-                  }}
-                >
-                  <div>
-                    <strong>{b.name}</strong>{" "}
-                    <span
-                      className={`status-pill ${installed ? "status-finished" : "status-paused"}`}
-                      style={{ marginLeft: 6 }}
-                    >
-                      {installed ? "Installed" : b.detected ? "Not installed" : "Not detected"}
-                    </span>
+                <div key={b.id} className="browser-host-row">
+                  <div className="browser-host-main">
+                    <div className="browser-host-head">
+                      <strong>{b.name}</strong>
+                      <span
+                        className={`status-tag ${installed ? "status-finished" : "status-paused"}`}
+                      >
+                        {installed ? "Installed" : b.detected ? "Not installed" : "Not detected"}
+                      </span>
+                    </div>
                     {b.sandboxed_warning && (
-                      <div style={{ fontSize: 11, color: "var(--warning)", marginTop: 3 }}>
-                        {b.sandboxed_warning}
-                      </div>
+                      <span className="browser-host-warn">{b.sandboxed_warning}</span>
                     )}
                   </div>
                   <button
                     type="button"
-                    className="btn"
-                    onClick={() => handleInstallHost([b.id])}
+                    className="btn btn-compact"
+                    onClick={() => void handleInstallHost([b.id])}
                   >
                     {installed ? "Repair" : "Install Host"}
                   </button>
@@ -414,16 +504,17 @@ export function SettingsModal({
       )}
 
       {tab === "backup" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="stack-col">
           <div>
-            <button type="button" className="btn" onClick={handleExport}>
-              Export Settings &amp; Download List (JSON)
+            <button type="button" className="btn" onClick={() => void handleExport()}>
+              <DownloadIcon size={14} aria-hidden="true" /> Export Settings &amp; Download List (JSON)
             </button>
           </div>
           <div className="field">
             <label htmlFor="set-import">Import JSON Backup</label>
             <textarea
               id="set-import"
+              className="mono"
               rows={6}
               placeholder="Paste exported LinuxDM JSON bundle here…"
               value={importJson}
@@ -435,9 +526,9 @@ export function SettingsModal({
               type="button"
               className="btn btn-primary"
               disabled={!importJson.trim()}
-              onClick={handleImport}
+              onClick={() => void handleImport()}
             >
-              Import JSON
+              <Upload size={14} aria-hidden="true" /> Import JSON
             </button>
           </div>
         </div>

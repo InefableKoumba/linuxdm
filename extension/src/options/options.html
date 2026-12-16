@@ -2,71 +2,90 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>LinuxDM Extension — Capture Rules</title>
     <link rel="stylesheet" href="./options.css" />
   </head>
   <body>
-    <main class="container">
-      <header class="page-header">
-        <img src="../../icons/icon-48.png" alt="" width="32" height="32" />
+    <header class="masthead">
+      <div class="masthead-inner">
+        <svg class="brand-mark" width="32" height="32" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="4" fill="var(--signal-primary)" />
+          <rect x="6" y="5.5" width="4.5" height="2.2" rx="0.75" fill="#FFFFFF" opacity="0.92" />
+          <rect x="11.75" y="5.5" width="4.5" height="2.2" rx="0.75" fill="#FFFFFF" opacity="0.72" />
+          <rect x="17.5" y="5.5" width="4.5" height="2.2" rx="0.75" fill="#FFFFFF" opacity="0.92" />
+          <path d="M14 9.75V18.25M14 18.25L9.75 14M14 18.25L18.25 14" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="square" />
+          <rect x="6" y="21" width="16" height="2.2" rx="0.75" fill="#FFFFFF" />
+        </svg>
         <div>
           <h1>LinuxDM Capture Rules</h1>
-          <p>Choose which browser downloads are handed off to LinuxDM.</p>
+          <p>Choose which browser downloads and video streams are handed off to LinuxDM.</p>
         </div>
-      </header>
+      </div>
+    </header>
 
+    <main class="container">
       <form id="rules-form" class="card">
-        <label class="checkbox">
-          <input id="opt-enabled" type="checkbox" />
-          <span>Enable automatic download capture</span>
-        </label>
+        <fieldset class="rule-group">
+          <legend>Capture Behavior</legend>
+          <label class="checkbox">
+            <input id="opt-enabled" type="checkbox" />
+            <span>Enable automatic download capture</span>
+          </label>
 
-        <label class="checkbox">
-          <input id="opt-silent" type="checkbox" />
-          <span>Silent capture (start in LinuxDM without showing the New Download dialog)</span>
-        </label>
+          <label class="checkbox">
+            <input id="opt-silent" type="checkbox" />
+            <span>Silent capture (start in LinuxDM without showing the New Download dialog)</span>
+          </label>
 
-        <label class="checkbox">
-          <input id="opt-alt" type="checkbox" />
-          <span>Hold <strong>Alt</strong> while clicking a link to bypass LinuxDM and use browser download</span>
-        </label>
+          <label class="checkbox">
+            <input id="opt-alt" type="checkbox" />
+            <span>Hold <strong>Alt</strong> while clicking a link to bypass LinuxDM and use browser download</span>
+          </label>
 
-        <label class="checkbox">
-          <input id="opt-detect-media" type="checkbox" />
-          <span>Detect videos on pages (HLS / DASH streams and video/audio files) and list them in the toolbar popup</span>
-        </label>
+          <label class="checkbox">
+            <input id="opt-detect-media" type="checkbox" />
+            <span>Detect videos on pages (HLS / DASH streams and video/audio files) and list them in the toolbar popup</span>
+          </label>
 
-        <label class="checkbox">
-          <input id="opt-video-button" type="checkbox" />
-          <span>Show a <strong>Download video</strong> button over video players</span>
-        </label>
+          <label class="checkbox">
+            <input id="opt-video-button" type="checkbox" />
+            <span>Show a <strong>Download video</strong> button over video players</span>
+          </label>
+        </fieldset>
 
-        <div class="field">
-          <label for="opt-min-size">Minimum file size (KiB, 0 = capture any size when known)</label>
-          <input id="opt-min-size" type="number" min="0" step="64" />
-        </div>
-
-        <div class="field">
-          <label for="opt-extensions">Captured file extensions (comma-separated, without dot)</label>
-          <textarea id="opt-extensions" rows="3"></textarea>
-        </div>
-
-        <div class="field">
-          <label for="opt-mimes">Captured MIME types or prefixes (one per line, e.g. video/)</label>
-          <textarea id="opt-mimes" rows="4"></textarea>
-        </div>
-
-        <div class="grid-2">
+        <fieldset class="rule-group">
+          <legend>File Size &amp; Media Filters</legend>
           <div class="field">
-            <label for="opt-allow">Site Allow List (always capture, one hostname per line)</label>
-            <textarea id="opt-allow" rows="4" placeholder="releases.ubuntu.com&#10;cdn.example.org"></textarea>
+            <label for="opt-min-size">Minimum file size (KiB, 0 = capture any size when known)</label>
+            <input id="opt-min-size" class="tabular" type="number" min="0" step="64" />
           </div>
+
           <div class="field">
-            <label for="opt-block">Site Block List (never capture, one hostname per line)</label>
-            <textarea id="opt-block" rows="4" placeholder="docs.google.com&#10;internal.example.local"></textarea>
+            <label for="opt-extensions">Captured file extensions (comma-separated, without dot)</label>
+            <textarea id="opt-extensions" class="mono" rows="3"></textarea>
           </div>
-        </div>
+
+          <div class="field">
+            <label for="opt-mimes">Captured MIME types or prefixes (one per line, e.g. video/)</label>
+            <textarea id="opt-mimes" class="mono" rows="4"></textarea>
+          </div>
+        </fieldset>
+
+        <fieldset class="rule-group">
+          <legend>Site Lists</legend>
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-allow">Site Allow List (always capture, one hostname per line)</label>
+              <textarea id="opt-allow" class="mono" rows="4" placeholder="releases.ubuntu.com&#10;cdn.example.org"></textarea>
+            </div>
+            <div class="field">
+              <label for="opt-block">Site Block List (never capture, one hostname per line)</label>
+              <textarea id="opt-block" class="mono" rows="4" placeholder="docs.google.com&#10;internal.example.local"></textarea>
+            </div>
+          </div>
+        </fieldset>
 
         <div class="actions">
           <button id="reset-btn" type="button" class="btn">Reset Defaults</button>

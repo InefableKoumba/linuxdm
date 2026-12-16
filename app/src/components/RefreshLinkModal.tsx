@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AlertCircle, Info } from "lucide-react";
 import { api } from "../api";
 import type { Download } from "../types";
 import { ModalDialog } from "./ModalDialog";
@@ -30,7 +31,7 @@ export function RefreshLinkModal({
 
   const handleSubmit = async () => {
     if (!newUrl.trim()) {
-      setError("Enter a valid fresh URL.");
+      setError("Enter a valid fresh download URL.");
       return;
     }
     setBusy(true);
@@ -64,7 +65,7 @@ export function RefreshLinkModal({
             type="button"
             className="btn btn-primary"
             disabled={busy}
-            onClick={handleSubmit}
+            onClick={() => void handleSubmit()}
           >
             {busy ? "Verifying…" : "Update & Resume"}
           </button>
@@ -72,24 +73,37 @@ export function RefreshLinkModal({
       }
     >
       <div className="notice-box info">
-        Paste a fresh download URL for <strong>{download.file_name}</strong>. LinuxDM will verify
-        matching file size/ETag and continue the existing partial file without losing progress.
+        <Info size={15} aria-hidden="true" />
+        <span>
+          Paste a fresh download URL for <strong>{download.file_name}</strong>. LinuxDM verifies
+          matching file size or ETag and continues the partial file without losing progress.
+        </span>
       </div>
-      {error && <div className="notice-box">{error}</div>}
+
+      {error && (
+        <div className="notice-box error" role="alert">
+          <AlertCircle size={15} aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
       <div className="field">
         <label htmlFor="rf-url">New Download URL</label>
         <input
           id="rf-url"
+          className="mono"
           type="url"
           autoFocus
           value={newUrl}
           onChange={(e) => setNewUrl(e.target.value)}
         />
       </div>
+
       <div className="field">
         <label htmlFor="rf-cookies">Updated Cookies (optional)</label>
         <input
           id="rf-cookies"
+          className="mono"
           placeholder="session=...; token=..."
           value={cookies}
           onChange={(e) => setCookies(e.target.value)}

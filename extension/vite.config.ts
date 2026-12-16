@@ -28,12 +28,17 @@ export default defineConfig({
       input: {
         background: resolve(__dirname, "src/background.ts"),
         content: resolve(__dirname, "src/content.ts"),
+        "media-hook": resolve(__dirname, "src/media-hook.ts"),
         popup: resolve(__dirname, "src/popup/popup.html"),
         options: resolve(__dirname, "src/options/options.html"),
       },
       output: {
         entryFileNames: (chunk) => {
-          if (chunk.name === "background" || chunk.name === "content") {
+          if (
+            chunk.name === "background" ||
+            chunk.name === "content" ||
+            chunk.name === "media-hook"
+          ) {
             return "[name].js";
           }
           return "assets/[name].js";

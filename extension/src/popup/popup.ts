@@ -1,3 +1,5 @@
+import "@fontsource-variable/public-sans";
+import "@fontsource-variable/jetbrains-mono";
 import { mediaDisplayName, type DetectedMedia } from "../shared/media";
 import type { CaptureRules, HostConnectionState, StreamInfo, StreamSpec } from "../shared/types";
 
@@ -5,11 +7,24 @@ const toggleEl = document.getElementById("capture-toggle") as HTMLInputElement;
 const dotEl = document.getElementById("status-dot") as HTMLElement;
 const titleEl = document.getElementById("status-title") as HTMLElement;
 const detailEl = document.getElementById("status-detail") as HTMLElement;
+const telemetryStrip = document.getElementById("telemetry-strip") as HTMLElement;
+const telemetryRate = document.getElementById("telemetry-rate") as HTMLElement;
+const telemetryActive = document.getElementById("telemetry-active") as HTMLElement;
 const recheckBtn = document.getElementById("recheck-btn") as HTMLButtonElement;
 const optionsBtn = document.getElementById("options-btn") as HTMLButtonElement;
 const mediaSection = document.getElementById("media-section") as HTMLElement;
 const mediaList = document.getElementById("media-list") as HTMLElement;
 const mediaStatus = document.getElementById("media-status") as HTMLElement;
+
+const hasChromeRuntime = typeof chrome !== "undefined" && Boolean(chrome.runtime?.sendMessage);
+const isDevDemoPreview =
+  import.meta.env.DEV &&
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("demo") === "1";
+
+function plural(n: number, singular: string, pluralWord: string): string {
+  return `${n} ${n === 1 ? singular : pluralWord}`;
+}
 
 function formatSize(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return "";
@@ -23,7 +38,11 @@ function formatSize(bytes: number | null | undefined): string {
   return `${v.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  cls?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
   if (text !== undefined) node.textContent = text;
@@ -37,6 +56,7 @@ async function download(
   what: string,
   title?: string,
 ): Promise<void> {
+  if (!hasChromeRuntime) return;
   mediaStatus.className = "media-status";
   mediaStatus.textContent = "Sending to LinuxDM…";
   const resp = (await chrome.runtime.sendMessage({
@@ -55,7 +75,13 @@ async function download(
   }
 }
 
-async function loadQualities(tabId: number, url: string, name: string, container: HTMLElement): Promise<void> {
+async function loadQualities(
+  tabId: number,
+  url: string,
+  name: string,
+  container: HTMLElement,
+): Promise<void> {
+  if (!hasChromeRuntime) return;
   container.replaceChildren(el("div", "muted", "Loading qualities…"));
   const resp = (await chrome.runtime.sendMessage({ type: "LINUXDM_PROBE_STREAM", tabId, url })) as
     | { ok: boolean; stream?: StreamInfo; error?: string }
@@ -79,7 +105,9 @@ async function loadQualities(tabId: number, url: string, name: string, container
     b.type = "button";
     const size = formatSize(v.estimated_size);
     if (size) b.append(el("small", undefined, `≈ ${size}`));
-    b.title = [v.width && v.height ? `${v.width}×${v.height}` : "", v.codecs ?? ""].filter(Boolean).join(" • ");
+    b.title = [v.width && v.height ? `${v.width}×${v.height}` : "", v.codecs ?? ""]
+      .filter(Boolean)
+      .join(" • ");
     b.addEventListener("click", () => {
       void download(
         tabId,
@@ -97,19 +125,20 @@ async function loadQualities(tabId: number, url: string, name: string, container
 }
 
 async function renderMedia(): Promise<void> {
+  if (!hasChromeRuntime || !chrome.tabs?.query) return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.id === undefined) return;
   const tabId = tab.id;
   const resp = (await chrome.runtime.sendMessage({ type: "LINUXDM_GET_TAB_MEDIA", tabId })) as
-    | { ok: boolean; items: DetectedMedia[]; pageExtraction?: boolean }
+    | { ok: boolean; items: DetectedMedia[]; pageExtraction?: boolean; canInstallYtdlp?: boolean }
     | undefined;
   const items = resp?.items ?? [];
   const pageUrl = tab.url && /^https?:/.test(tab.url) ? tab.url : undefined;
   const canExtract = Boolean(resp?.pageExtraction && pageUrl);
-  mediaSection.hidden = items.length === 0 && !canExtract;
+  const canInstall = Boolean(resp?.canInstallYtdlp && pageUrl && !canExtract);
+  mediaSection.hidden = items.length === 0 && !canExtract && !canInstall;
   mediaList.replaceChildren();
   if (canExtract && pageUrl) {
-    // Reading a page through yt-dlp takes a few seconds, so only on request.
     const row = el("div", "media-item");
     const head = el("div", "media-head");
     head.append(el("span", "kind", "PAGE"));
@@ -119,15 +148,50 @@ async function renderMedia(): Promise<void> {
     const body = el("div", "qualities");
     const find = el("button", "quality", "Find videos on this page");
     find.type = "button";
-    find.addEventListener("click", () => void loadQualities(tabId, pageUrl, tab.title || pageUrl, body));
+    find.addEventListener("click", () =>
+      void loadQualities(tabId, pageUrl, tab.title || pageUrl, body),
+    );
     body.append(find);
+    row.append(head, body);
+    mediaList.append(row);
+  } else if (canInstall && pageUrl) {
+    const row = el("div", "media-item");
+    const head = el("div", "media-head");
+    head.append(el("span", "kind", "PAGE"));
+    const name = el("span", "media-name", tab.title || pageUrl);
+    name.title = pageUrl;
+    head.append(name);
+    const body = el("div", "qualities");
+    const installBtn = el("button", "quality", "Enable YouTube & Web Videos (Install yt-dlp)");
+    installBtn.type = "button";
+    installBtn.addEventListener("click", async () => {
+      installBtn.disabled = true;
+      installBtn.textContent = "Downloading & verifying yt-dlp…";
+      const installResp = (await chrome.runtime
+        .sendMessage({ type: "LINUXDM_INSTALL_YTDLP", tabId })
+        .catch(() => ({ ok: false, error: "Could not reach LinuxDM." }))) as
+        | { ok: boolean; error?: string }
+        | undefined;
+      if (installResp?.ok) {
+        void loadQualities(tabId, pageUrl, tab.title || pageUrl, body);
+      } else {
+        installBtn.disabled = false;
+        installBtn.textContent = "Retry Install yt-dlp";
+        body.querySelector(".warn")?.remove();
+        body.append(el("div", "warn", installResp?.error ?? "Could not install yt-dlp."));
+      }
+    });
+    body.append(installBtn);
     row.append(head, body);
     mediaList.append(row);
   }
   for (const m of items) {
     const row = el("div", "media-item");
     const head = el("div", "media-head");
-    const kind = m.kind === "file" ? (m.mime?.split("/")[1] ?? "file").toUpperCase() : m.kind.toUpperCase();
+    const kind =
+      m.kind === "file"
+        ? (m.mime?.split("/")[1] ?? "file").toUpperCase()
+        : m.kind.toUpperCase();
     head.append(el("span", "kind", kind));
     const name = el("span", "media-name", mediaDisplayName(m));
     name.title = m.url;
@@ -161,23 +225,36 @@ function renderStatus(conn: HostConnectionState, rules: CaptureRules): void {
   if (conn.status === "connected") {
     dotEl.classList.add("ok");
     titleEl.textContent = `Connected — LinuxDM v${conn.appVersion}`;
-    detailEl.textContent =
-      conn.activeCount > 0
-        ? `${conn.activeCount} active download(s) • ${formatSpeed(conn.speedBps)}`
-        : rules.enabled
-          ? "Ready to capture downloads."
-          : "Connected, but capture is paused.";
+    detailEl.textContent = rules.enabled
+      ? "Automatic capture enabled."
+      : "Connected, but capture is paused.";
+
+    telemetryStrip.hidden = false;
+    if (conn.activeCount > 0) {
+      telemetryRate.className = "telemetry-rate";
+      telemetryRate.textContent = formatSpeed(conn.speedBps);
+      telemetryActive.className = "telemetry-active";
+      telemetryActive.textContent = `${plural(conn.activeCount, "active transfer", "active transfers")}`;
+    } else {
+      telemetryRate.className = "telemetry-rate idle";
+      telemetryRate.textContent = "0 B/s";
+      telemetryActive.className = "telemetry-active idle";
+      telemetryActive.textContent = "Idle";
+    }
   } else if (conn.status === "app_not_running") {
     dotEl.classList.add("warn");
+    telemetryStrip.hidden = true;
     titleEl.textContent = "App not running";
     detailEl.textContent =
       "LinuxDM will auto-start on the next download, or open LinuxDM manually.";
   } else if (conn.status === "host_access_forbidden") {
     dotEl.classList.add("err");
+    telemetryStrip.hidden = true;
     titleEl.textContent = "Extension ID not authorized";
     detailEl.textContent = `Add Extension ID "${conn.extensionId}" in LinuxDM -> Settings -> Browser Integration and click Install Host.`;
   } else {
     dotEl.classList.add("err");
+    telemetryStrip.hidden = true;
     titleEl.textContent = "Native host not installed";
     detailEl.textContent =
       "Open LinuxDM -> Settings -> Browser Integration and click Install Host.";
@@ -185,6 +262,60 @@ function renderStatus(conn: HostConnectionState, rules: CaptureRules): void {
 }
 
 async function refresh(): Promise<void> {
+  if (!hasChromeRuntime) {
+    if (isDevDemoPreview) {
+      renderStatus(
+        {
+          status: "connected",
+          appVersion: "1.0.0",
+          activeCount: 2,
+          speedBps: Math.round(84.6 * 1024 * 1024),
+        },
+        {
+          enabled: true,
+          silentMode: false,
+          altKeyBypass: true,
+          minSizeBytes: 0,
+          extensions: [],
+          mimeTypes: [],
+          allowSites: [],
+          blockSites: [],
+          detectMedia: true,
+          showVideoButton: true,
+        },
+      );
+      mediaSection.hidden = false;
+      mediaList.replaceChildren();
+      const row = el("div", "media-item");
+      const head = el("div", "media-head");
+      head.append(
+        el("span", "kind", "HLS"),
+        el("span", "media-name", "Blender Conference 2026 Keynote"),
+      );
+      const body = el("div", "qualities");
+      const q1 = el("button", "quality", "2160p60");
+      q1.type = "button";
+      q1.append(el("small", undefined, "≈ 2.4 GiB"));
+      const q2 = el("button", "quality", "1080p60");
+      q2.type = "button";
+      q2.append(el("small", undefined, "≈ 890 MiB"));
+      const q3 = el("button", "quality", "Audio only");
+      q3.type = "button";
+      q3.append(el("small", undefined, "≈ 64 MiB"));
+      body.append(q1, q2, q3);
+      row.append(head, body);
+      mediaList.append(row);
+      return;
+    }
+
+    dotEl.className = "dot warn";
+    telemetryStrip.hidden = true;
+    toggleEl.checked = false;
+    titleEl.textContent = "Browser extension runtime unavailable";
+    detailEl.textContent = "Open this popup from the browser toolbar while LinuxDM is installed.";
+    return;
+  }
+
   titleEl.textContent = "Checking connection…";
   detailEl.textContent = "";
   const resp = (await chrome.runtime.sendMessage({ type: "LINUXDM_GET_STATUS" })) as {
@@ -198,6 +329,7 @@ async function refresh(): Promise<void> {
 }
 
 toggleEl.addEventListener("change", async () => {
+  if (!hasChromeRuntime) return;
   const resp = (await chrome.runtime.sendMessage({
     type: "LINUXDM_TOGGLE_ENABLED",
     enabled: toggleEl.checked,
@@ -209,11 +341,11 @@ toggleEl.addEventListener("change", async () => {
 
 recheckBtn.addEventListener("click", () => {
   void refresh();
-void renderMedia();
+  void renderMedia();
 });
 
 optionsBtn.addEventListener("click", () => {
-  void chrome.runtime.openOptionsPage();
+  if (hasChromeRuntime) void chrome.runtime.openOptionsPage();
 });
 
 void refresh();

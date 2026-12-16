@@ -194,6 +194,19 @@ impl DownloadManager {
         user_agent: Option<&str>,
         headers: HashMap<String, String>,
     ) -> Result<StreamInfo> {
+        self.probe_stream_with_hint(url, None, referrer, cookies, user_agent, headers)
+            .await
+    }
+
+    pub async fn probe_stream_with_hint(
+        &self,
+        url: &str,
+        kind_hint: Option<crate::models::StreamKind>,
+        referrer: Option<&str>,
+        cookies: Option<&str>,
+        user_agent: Option<&str>,
+        headers: HashMap<String, String>,
+    ) -> Result<StreamInfo> {
         let settings = self.get_settings();
         let client = build_http_client(&settings.proxy)?;
         let sec = DownloadSecrets {
@@ -203,7 +216,18 @@ impl DownloadManager {
             headers,
             auth: None,
         };
-        crate::extract::probe_media(&client, &settings, url, referrer, Some(&sec)).await
+        crate::extract::probe_media_with_hint(&client, &settings, url, kind_hint, referrer, Some(&sec)).await
+    }
+
+    /// Inspect `yt-dlp`, JS runtime, and `ffmpeg` availability for web-page video extraction.
+    pub async fn ytdlp_status(&self) -> crate::extract::YtdlpStatus {
+        crate::extract::ytdlp_status().await
+    }
+
+    /// Download (or update) LinuxDM's managed `yt-dlp` binary using current proxy settings.
+    pub async fn install_or_update_ytdlp(&self) -> Result<crate::extract::YtdlpStatus> {
+        let settings = self.get_settings();
+        crate::extract::install_or_update_ytdlp(&settings).await
     }
 
     /// Add a new download to the database and optionally start/queue it.

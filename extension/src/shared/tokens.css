@@ -1,0 +1,78 @@
+:root {
+  color-scheme: light dark;
+
+  /* Typography (identical to Desktop App) */
+  --font-ui: "Public Sans Variable", "Public Sans", system-ui, -apple-system, "Noto Sans", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Fira Mono", monospace;
+
+  /* Precision Swiss Radii */
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  /* Committed Alpine-Slate Header/Rail */
+  --rail-bg: light-dark(#19202b, #0f141c);
+  --rail-surface: light-dark(#11161e, #0a0e14);
+  --rail-border: light-dark(#2c3748, #232d3d);
+  --rail-text: #f2f5f9;
+  --rail-muted: light-dark(#a4b2c4, #99a8bc);
+
+  /* Content Surfaces */
+  --bg-canvas: light-dark(#ffffff, #151b24);
+  --bg-band: light-dark(#f1f4f8, #11161e);
+  --bg-subtle: light-dark(#f7f8fa, #0d1219);
+  --bg-hover: light-dark(#edf1f7, #1d2532);
+
+  /* Text Hierarchy */
+  --text-primary: light-dark(#141923, #eff3f8);
+  --text-secondary: light-dark(#434e5e, #bcc7d6);
+  --text-muted: light-dark(#556275, #96a5b8);
+
+  /* Borders & Architectural Rules */
+  --border: light-dark(#d5dce6, #273142);
+  --border-strong: light-dark(#b4c0d0, #3d4b63);
+  --rule-major: light-dark(#19202b, #42536e);
+
+  /* Signal & Semantic Palette */
+  --signal-primary: light-dark(#c8281e, #d13329);
+  --signal-primary-hover: light-dark(#ae2017, #e04137);
+  --signal-primary-text: #ffffff;
+
+  --track-active: light-dark(#1b5299, #6ba6ff);
+  --track-active-bg: light-dark(#dce8f8, #182a46);
+
+  --state-ok: light-dark(#146e44, #4bd693);
+  --state-ok-bg: light-dark(#dcf2e7, #123024);
+
+  --state-warn: light-dark(#945500, #f5b942);
+  --state-warn-bg: light-dark(#fef0d6, #33250c);
+
+  --state-err: light-dark(#b4231a, #ff8078);
+  --state-err-bg: light-dark(#fce1df, #3b1718);
+
+  --focus-ring: var(--track-active);
+  accent-color: var(--track-active);
+  scrollbar-color: light-dark(#9aa7b8, #45546b) light-dark(#eef2f6, #11161e);
+  scrollbar-width: thin;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+::selection {
+  background: var(--track-active-bg);
+  color: var(--text-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+input,
+textarea {
+  caret-color: var(--track-active);
+}

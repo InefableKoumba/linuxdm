@@ -67,6 +67,8 @@ pub struct AddDownloadPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ProbeStreamPayload {
     pub url: String,
+    #[serde(default)]
+    pub kind: Option<crate::models::StreamKind>,
     pub referrer: Option<String>,
     pub cookies: Option<String>,
     pub user_agent: Option<String>,
@@ -405,8 +407,9 @@ pub async fn dispatch_ipc_bytes(
                 Err(e) => return IpcResponse::err("BAD_REQUEST", format!("Invalid probe_stream payload: {e}")),
             };
             match manager
-                .probe_stream(
+                .probe_stream_with_hint(
                     &payload.url,
+                    payload.kind,
                     payload.referrer.as_deref(),
                     payload.cookies.as_deref(),
                     payload.user_agent.as_deref(),
@@ -418,6 +421,15 @@ pub async fn dispatch_ipc_bytes(
                 Err(e) => IpcResponse::err("STREAM_PROBE_FAILED", e.to_string()),
             }
         }
+
+        "install_ytdlp" => match manager.install_or_update_ytdlp().await {
+            Ok(status) => IpcResponse {
+                ytdlp_available: Some(status.available),
+                message: status.version,
+                ..IpcResponse::ok_download(None)
+            },
+            Err(e) => IpcResponse::err("YTDLP_INSTALL_FAILED", e.to_string()),
+        },
 
         "add_batch" => {
             let payload: AddBatchPayload = match serde_json::from_value(envelope.payload) {

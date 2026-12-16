@@ -161,6 +161,8 @@ fn main() {
             commands::import_bundle,
             commands::get_browser_hosts,
             commands::install_browser_hosts,
+            commands::get_ytdlp_status,
+            commands::install_ytdlp,
             commands::open_file,
             commands::open_containing_folder,
             commands::execute_queue_action,

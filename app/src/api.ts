@@ -13,6 +13,7 @@ import type {
   ScheduleConfig,
   SegmentSnapshot,
   StreamInfo,
+  YtdlpStatus,
 } from "./types";
 
 export const api = {
@@ -92,6 +93,8 @@ export const api = {
   getBrowserHosts: () => invoke<BrowserHostStatus[]>("get_browser_hosts"),
   installBrowserHosts: (browserIds: string[], extensionIds: string[]) =>
     invoke<string[]>("install_browser_hosts", { browserIds, extensionIds }),
+  getYtdlpStatus: () => invoke<YtdlpStatus>("get_ytdlp_status"),
+  installYtdlp: () => invoke<YtdlpStatus>("install_ytdlp"),
 
   openFile: (id: number) => invoke<void>("open_file", { id }),
   openContainingFolder: (id: number) => invoke<void>("open_containing_folder", { id }),

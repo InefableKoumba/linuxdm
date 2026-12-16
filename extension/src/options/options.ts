@@ -1,3 +1,5 @@
+import "@fontsource-variable/public-sans";
+import "@fontsource-variable/jetbrains-mono";
 import { loadRules, saveRules } from "../shared/storage";
 import { DEFAULT_RULES, type CaptureRules } from "../shared/types";
 
@@ -14,6 +16,8 @@ const allowEl = document.getElementById("opt-allow") as HTMLTextAreaElement;
 const blockEl = document.getElementById("opt-block") as HTMLTextAreaElement;
 const resetBtn = document.getElementById("reset-btn") as HTMLButtonElement;
 const statusEl = document.getElementById("save-status") as HTMLElement;
+
+const hasChromeStorage = typeof chrome !== "undefined" && Boolean(chrome.storage?.sync);
 
 function populate(rules: CaptureRules): void {
   enabledEl.checked = rules.enabled;
@@ -52,9 +56,11 @@ form.addEventListener("submit", async (e) => {
     detectMedia: detectMediaEl.checked,
     showVideoButton: videoButtonEl.checked,
   };
-  await saveRules(next);
-  await chrome.runtime.sendMessage({ type: "LINUXDM_RULES_UPDATED" }).catch(() => {});
-  statusEl.textContent = "Saved!";
+  if (hasChromeStorage) {
+    await saveRules(next);
+    await chrome.runtime.sendMessage({ type: "LINUXDM_RULES_UPDATED" }).catch(() => {});
+  }
+  statusEl.textContent = "Rules saved.";
   setTimeout(() => {
     statusEl.textContent = "";
   }, 2500);
@@ -62,12 +68,14 @@ form.addEventListener("submit", async (e) => {
 
 resetBtn.addEventListener("click", async () => {
   populate(DEFAULT_RULES);
-  await saveRules(DEFAULT_RULES);
-  await chrome.runtime.sendMessage({ type: "LINUXDM_RULES_UPDATED" }).catch(() => {});
+  if (hasChromeStorage) {
+    await saveRules(DEFAULT_RULES);
+    await chrome.runtime.sendMessage({ type: "LINUXDM_RULES_UPDATED" }).catch(() => {});
+  }
   statusEl.textContent = "Defaults restored.";
 });
 
 void (async () => {
-  const rules = await loadRules();
+  const rules = hasChromeStorage ? await loadRules() : DEFAULT_RULES;
   populate(rules);
 })();

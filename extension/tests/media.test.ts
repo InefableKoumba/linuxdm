@@ -14,15 +14,18 @@ const BIG = MIN_MEDIA_FILE_BYTES * 20;
 describe("Media detection (EXT-11)", () => {
   it("recognises HLS and DASH manifests by MIME type or extension", () => {
     expect(classifyMediaResponse("https://cdn.example.com/v/master.m3u8?tok=1", undefined, 500)).toBe("hls");
+    expect(classifyMediaResponse("https://cdn.example.com/v/master.m3u", "text/plain", 500)).toBe("hls");
     expect(classifyMediaResponse("https://cdn.example.com/play", "application/vnd.apple.mpegurl", 500)).toBe("hls");
     expect(classifyMediaResponse("https://cdn.example.com/play", "application/x-mpegURL; charset=utf-8", 1)).toBe("hls");
     expect(classifyMediaResponse("https://cdn.example.com/m.mpd", "text/xml", 900)).toBe("dash");
     expect(classifyMediaResponse("https://cdn.example.com/m", "application/dash+xml", 900)).toBe("dash");
+    expect(classifyMediaResponse("https://cdn.example.com/m", "video/vnd.mpeg.dash.mpd", 900)).toBe("dash");
   });
 
-  it("recognises large progressive media files", () => {
+  it("recognises large progressive media files and chunked <video> streams", () => {
     expect(classifyMediaResponse("https://cdn.example.com/movie.mp4", "video/mp4", BIG)).toBe("file");
     expect(classifyMediaResponse("https://cdn.example.com/get?id=4", "audio/mpeg", BIG)).toBe("file");
+    expect(classifyMediaResponse("https://cdn.example.com/stream/video", "video/mp4", undefined, "media")).toBe("file");
   });
 
   it("ignores segments, small files, ranged URLs and non-media", () => {

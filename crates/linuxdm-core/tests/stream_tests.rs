@@ -348,3 +348,121 @@ async fn stream_download_resumes_after_pause() {
     let refetched = server.requests.load(Ordering::Relaxed) - requests_before;
     assert!(refetched < 14, "resume refetched {refetched} requests");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_download_strips_large_jpeg_decoy_headers() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let media = tempfile::tempdir().unwrap();
+    let decoy_dir = media.path().join("decoy");
+    std::fs::create_dir_all(&decoy_dir).unwrap();
+
+    // Generate a 6 s single-rendition HLS MPEG-TS stream (produces the `[Original]` label).
+    ffmpeg(media.path(), &[
+        "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25",
+        "-f", "lavfi", "-i", "sine=frequency=440",
+        "-t", "6",
+        "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+        "-hls_segment_filename", "decoy/seg_%03d.ts",
+        "decoy/index.m3u8",
+    ]);
+
+    // Generate a valid 1920x1080 JPEG and ensure it is > 160 KiB (well beyond the 4 KiB fast probe)
+    // by inserting valid JPEG COM (0xFFFE) segments if needed.
+    ffmpeg(media.path(), &[
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=1",
+        "-frames:v", "1", "-q:v", "1", "decoy_frame.jpg",
+    ]);
+    let raw_jpg = std::fs::read(media.path().join("decoy_frame.jpg")).unwrap();
+    assert!(raw_jpg.starts_with(&[0xFF, 0xD8]) && raw_jpg.ends_with(&[0xFF, 0xD9]));
+    let mut decoy_jpg = Vec::with_capacity(raw_jpg.len().max(180 * 1024));
+    decoy_jpg.extend_from_slice(&raw_jpg[..2]);
+    while decoy_jpg.len() + raw_jpg.len() - 2 < 180 * 1024 {
+        // Valid JPEG COM marker (max payload 65533 bytes, length field includes its own 2 bytes)
+        let pad_len = 60_000usize;
+        decoy_jpg.extend_from_slice(&[0xFF, 0xFE]);
+        decoy_jpg.extend_from_slice(&((pad_len + 2) as u16).to_be_bytes());
+        // Include a 3-packet 0x47 coincidence inside the JPEG comment to verify false positives are ignored.
+        let mut comment = vec![0x3Au8; pad_len];
+        for k in 0..3 {
+            comment[107 + k * 188] = 0x47;
+        }
+        decoy_jpg.extend_from_slice(&comment);
+    }
+    decoy_jpg.extend_from_slice(&raw_jpg[2..]);
+    assert!(decoy_jpg.len() >= 180 * 1024);
+
+    // Prepend the large 1080p JPEG to every .ts segment and disguise them as .jpg URLs.
+    let playlist = std::fs::read_to_string(decoy_dir.join("index.m3u8")).unwrap();
+    let mut disguised_playlist = String::new();
+    for line in playlist.lines() {
+        if let Some(stem) = line.strip_suffix(".ts") {
+            let ts_path = decoy_dir.join(line);
+            let ts_bytes = std::fs::read(&ts_path).unwrap();
+            let mut wrapped = Vec::with_capacity(decoy_jpg.len() + ts_bytes.len());
+            wrapped.extend_from_slice(&decoy_jpg);
+            wrapped.extend_from_slice(&ts_bytes);
+            std::fs::write(decoy_dir.join(format!("{stem}.jpg")), wrapped).unwrap();
+            std::fs::remove_file(&ts_path).unwrap();
+            disguised_playlist.push_str(&format!("{stem}.jpg\n"));
+        } else {
+            disguised_playlist.push_str(line);
+            disguised_playlist.push('\n');
+        }
+    }
+    std::fs::write(decoy_dir.join("index.m3u8"), disguised_playlist).unwrap();
+
+    let (addr, server) = start_media_server(media.path().to_path_buf()).await;
+    let out = tempfile::tempdir().unwrap();
+    let db = Database::open(&out.path().join("db.sqlite")).unwrap();
+    let mgr = DownloadManager::new(db).unwrap();
+
+    let url = format!("http://{addr}/decoy/index.m3u8");
+    let info = mgr
+        .probe_stream(&url, None, Some(server.cookie), None, HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(info.kind, StreamKind::Hls);
+    assert_eq!(info.variants.len(), 1);
+    assert_eq!(info.variants[0].label, "Original");
+
+    let dl = mgr
+        .add_download(AddDownloadRequest {
+            url,
+            page_title: Some("Disguised Movie".into()),
+            save_dir: Some(out.path().to_string_lossy().to_string()),
+            cookies: Some(server.cookie.into()),
+            stream: Some(StreamSpec {
+                kind: info.kind,
+                video_id: info.variants[0].video_id.clone(),
+                audio_id: info.variants[0].audio_id.clone(),
+                label: Some(info.variants[0].label.clone()),
+            }),
+            start_now: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(dl.file_name, "Disguised Movie [Original].mp4");
+    let done = wait_done(&mgr, dl.id).await;
+    assert_eq!(done.stream.as_ref().and_then(|s| s.label.as_deref()), Some("Original"));
+
+    // Verify ffprobe sees real H.264 360p video + AAC audio at ~6 s (NOT 1080p MJPEG!).
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name,height:format=duration", "-of", "json"])
+        .arg(done.destination_path())
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = v["streams"].as_array().unwrap();
+    let video = streams.iter().find(|s| s["codec_type"] == "video").expect("video stream");
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio").expect("audio stream");
+    assert_eq!(video["codec_name"], "h264");
+    assert_eq!(video["height"], 360);
+    assert_eq!(audio["codec_name"], "aac");
+    let dur: f64 = v["format"]["duration"].as_str().unwrap().parse().unwrap();
+    assert!((dur - 6.0).abs() < 0.5, "expected ~6s video, got {dur}s");
+}

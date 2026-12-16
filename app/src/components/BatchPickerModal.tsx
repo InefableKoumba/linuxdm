@@ -47,12 +47,13 @@ export function BatchPickerModal({
     setPattern("");
     setExtFilter("all");
     setSaveDir(settings.default_save_dir);
+    setQueueId(queues[0]?.id ?? 1);
     const initial: Record<string, boolean> = {};
     for (const item of payload.items) {
       initial[item.url] = true;
     }
     setSelected(initial);
-  }, [payload, settings.default_save_dir]);
+  }, [payload, settings.default_save_dir, queues]);
 
   const extensions = useMemo(() => {
     if (!payload) return [];
@@ -132,7 +133,7 @@ export function BatchPickerModal({
             type="button"
             className="btn btn-primary"
             disabled={selectedVisible.length === 0}
-            onClick={handleConfirm}
+            onClick={() => void handleConfirm()}
           >
             Add {selectedVisible.length} Download{selectedVisible.length === 1 ? "" : "s"}
           </button>
@@ -169,6 +170,7 @@ export function BatchPickerModal({
           <label htmlFor="bp-dir">Save Folder</label>
           <input
             id="bp-dir"
+            className="mono"
             value={saveDir}
             onChange={(e) => setSaveDir(e.target.value)}
           />
@@ -189,14 +191,14 @@ export function BatchPickerModal({
         </div>
       </div>
 
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <button type="button" className="btn" onClick={() => setAllFiltered(true)}>
+      <div className="batch-toolbar">
+        <button type="button" className="btn btn-compact" onClick={() => setAllFiltered(true)}>
           Select All Shown
         </button>
-        <button type="button" className="btn" onClick={() => setAllFiltered(false)}>
+        <button type="button" className="btn btn-compact" onClick={() => setAllFiltered(false)}>
           Select None
         </button>
-        <label className="checkbox-row" style={{ marginLeft: "auto" }}>
+        <label className="checkbox-row batch-toolbar-right">
           <input
             type="checkbox"
             checked={startNow}
@@ -206,23 +208,9 @@ export function BatchPickerModal({
         </label>
       </div>
 
-      <div
-        style={{
-          maxHeight: 280,
-          overflowY: "auto",
-          border: "1px solid var(--border)",
-          borderRadius: 6,
-        }}
-      >
+      <div className="batch-list">
         {filtered.map((it) => (
-          <label
-            key={it.url}
-            className="checkbox-row"
-            style={{
-              padding: "6px 10px",
-              borderBottom: "1px solid color-mix(in srgb, var(--border) 50%, transparent)",
-            }}
-          >
+          <label key={it.url} className="checkbox-row batch-item">
             <input
               type="checkbox"
               checked={Boolean(selected[it.url])}
@@ -230,11 +218,9 @@ export function BatchPickerModal({
                 setSelected((prev) => ({ ...prev, [it.url]: e.target.checked }))
               }
             />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              <strong>{it.filename || it.text || it.url}</strong>
-              <span style={{ display: "block", fontSize: 11, color: "var(--text-muted)" }}>
-                {it.url}
-              </span>
+            <span className="batch-item-text">
+              <span className="batch-item-title">{it.filename || it.text || it.url}</span>
+              <span className="batch-item-url">{it.url}</span>
             </span>
           </label>
         ))}

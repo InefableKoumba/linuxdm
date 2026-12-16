@@ -9,6 +9,8 @@ export interface DetectedMedia {
   mime?: string;
   /** Total size in bytes for progressive files, when the server says. */
   size?: number;
+  /** Exact Referer sent when requesting the media (may be a cross-origin embed iframe). */
+  referrer?: string;
   pageUrl?: string;
   pageTitle?: string;
   /** Request headers the page sent with the manifest (auth tokens, Origin, ...). */
@@ -63,6 +65,7 @@ export function classifyMediaResponse(
   rawUrl: string,
   contentType: string | undefined,
   size: number | undefined,
+  resourceType?: string,
 ): MediaKind | null {
   let url: URL;
   try {
@@ -75,8 +78,10 @@ export function classifyMediaResponse(
   const mime = (contentType ?? "").split(";")[0].trim().toLowerCase();
   const ext = pathExtension(url);
 
-  if (mime.includes("mpegurl") || ext === "m3u8") return "hls";
-  if (mime === "application/dash+xml" || ext === "mpd") return "dash";
+  if (mime.includes("mpegurl") || ext === "m3u8" || ext === "m3u") return "hls";
+  if (mime === "application/dash+xml" || mime === "video/vnd.mpeg.dash.mpd" || ext === "mpd") {
+    return "dash";
+  }
 
   if (SEGMENT_EXTENSIONS.has(ext) || mime === "video/mp2t" || mime === "video/iso.segment") return null;
   const isMediaMime = mime.startsWith("video/") || mime.startsWith("audio/");
@@ -84,8 +89,14 @@ export function classifyMediaResponse(
   // Players that fetch byte ranges through query parameters are streaming segments.
   if (/[?&](range|bytes|byterange)=/i.test(url.search)) return null;
   if (SEGMENT_NAME.test(url.pathname)) return null;
-  if (size === undefined || size < MIN_MEDIA_FILE_BYTES) return null;
-  return "file";
+  if (size !== undefined) {
+    if (size < MIN_MEDIA_FILE_BYTES) return null;
+    return "file";
+  }
+  // When Content-Length is omitted (chunked progressive stream), only accept actual <video>/<audio>
+  // media element loads so small XHR previews without Content-Length aren't misclassified.
+  if (resourceType === "media" && isMediaMime) return "file";
+  return null;
 }
 
 /**

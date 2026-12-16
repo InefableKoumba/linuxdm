@@ -215,6 +215,15 @@ export interface BrowserHostStatus {
   installed_system: boolean;
 }
 
+export interface YtdlpStatus {
+  available: boolean;
+  managed: boolean;
+  path: string | null;
+  version: string | null;
+  js_runtime: string | null;
+  ffmpeg_available: boolean;
+}
+
 export type EngineEvent =
   | { type: "download_added"; download: Download }
   | { type: "download_updated"; download: Download }

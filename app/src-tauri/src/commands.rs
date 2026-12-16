@@ -1,6 +1,7 @@
 use linuxdm_core::browser_host::{
     detect_browser_hosts, install_user_manifests, set_autostart, BrowserHostStatus,
 };
+use linuxdm_core::extract::YtdlpStatus;
 use linuxdm_core::models::{
     AddDownloadRequest, AppSettings, Download, ExportBundle, OnCompleteAction, ProbeResult, Queue,
     RefreshLinkRequest, ScheduleConfig, Segment, StreamInfo,
@@ -263,6 +264,16 @@ pub fn install_browser_hosts(
         .into_iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect())
+}
+
+#[tauri::command]
+pub async fn get_ytdlp_status(state: State<'_, AppState>) -> CmdResult<YtdlpStatus> {
+    Ok(state.manager.ytdlp_status().await)
+}
+
+#[tauri::command]
+pub async fn install_ytdlp(state: State<'_, AppState>) -> CmdResult<YtdlpStatus> {
+    state.manager.install_or_update_ytdlp().await.map_err(map_err)
 }
 
 // ---------- Desktop Actions ----------

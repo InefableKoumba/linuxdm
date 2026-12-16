@@ -94,8 +94,7 @@ export function QueueModal({
           {editing && editing.id !== 1 && (
             <button
               type="button"
-              className="btn btn-danger"
-              style={{ marginRight: "auto" }}
+              className="btn btn-danger dialog-footer-start"
               onClick={async () => {
                 await onDelete(editing.id);
                 onClose();
@@ -107,7 +106,7 @@ export function QueueModal({
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="btn btn-primary" onClick={handleSave}>
+          <button type="button" className="btn btn-primary" onClick={() => void handleSave()}>
             Save Queue
           </button>
         </>
@@ -128,6 +127,7 @@ export function QueueModal({
           <label htmlFor="q-par">Simultaneous Downloads</label>
           <input
             id="q-par"
+            className="tabular"
             type="number"
             min={1}
             max={20}
@@ -139,6 +139,7 @@ export function QueueModal({
           <label htmlFor="q-speed">Queue Speed Limit (KiB/s)</label>
           <input
             id="q-speed"
+            className="tabular"
             type="number"
             min={0}
             placeholder="Unlimited"
@@ -177,6 +178,7 @@ export function QueueModal({
             <label htmlFor="q-start">Start Time</label>
             <input
               id="q-start"
+              className="tabular"
               type="time"
               value={startTime}
               onChange={(e) => setStartTime(e.target.value)}
@@ -186,6 +188,7 @@ export function QueueModal({
             <label htmlFor="q-stop">Stop Time</label>
             <input
               id="q-stop"
+              className="tabular"
               type="time"
               value={stopTime}
               onChange={(e) => setStopTime(e.target.value)}
@@ -193,12 +196,13 @@ export function QueueModal({
           </div>
           <div className="field full">
             <label>Days of Week (empty = every day)</label>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <div className="day-picker" role="group" aria-label="Scheduled days">
               {DAYS.map((label, i) => (
                 <button
                   key={label}
                   type="button"
-                  className={`btn${days.includes(i) ? " btn-primary" : ""}`}
+                  className="btn btn-compact"
+                  aria-pressed={days.includes(i)}
                   onClick={() => toggleDay(i)}
                 >
                   {label}

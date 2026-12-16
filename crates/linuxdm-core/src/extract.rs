@@ -14,32 +14,372 @@ use crate::error::{LinuxDmError, Result};
 use crate::models::{
     AppSettings, DownloadSecrets, ProxyMode, StreamInfo, StreamKind, StreamSpec, StreamVariant,
 };
-use crate::probe::probe_url;
+use crate::probe::{build_http_client, probe_url};
 use crate::stream::{detect_stream_kind, find_ffmpeg, is_hls_master, parse_hls_media, probe_stream, Chunk, Track};
+use futures_util::StreamExt;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 /// Chunk size for direct files when yt-dlp doesn't suggest one. Large single requests to
 /// some CDNs (YouTube's included) get throttled; ~10 MiB requests are served at full speed.
 const DEFAULT_CHUNK_BYTES: u64 = 10 * 1024 * 1024;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
+const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_YTDLP_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const YTDLP_RELEASES_LATEST_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+const YTDLP_LATEST_DOWNLOAD_BASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 
-/// Locate yt-dlp: `$LINUXDM_YTDLP`, else `yt-dlp` on `PATH`.
+static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YtdlpStatus {
+    pub available: bool,
+    pub managed: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub js_runtime: Option<String>,
+    pub ffmpeg_available: bool,
+}
+
+/// Path where LinuxDM stores its self-managed standalone `yt-dlp` binary:
+/// `~/.local/share/linuxdm/bin/yt-dlp`.
+pub fn managed_ytdlp_path() -> PathBuf {
+    dirs::data_local_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("linuxdm")
+        .join("bin")
+        .join("yt-dlp")
+}
+
+/// Release asset name on GitHub for the current Linux CPU architecture.
+pub fn ytdlp_asset_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "yt-dlp_linux",
+        "aarch64" => "yt-dlp_linux_aarch64",
+        "arm" => "yt-dlp_linux_armv7l",
+        _ => "yt-dlp",
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Locate yt-dlp: `$LINUXDM_YTDLP`, else LinuxDM's managed binary, else `PATH`, else `~/.local/bin/yt-dlp`.
 pub fn find_ytdlp() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LINUXDM_YTDLP").map(PathBuf::from) {
         return p.is_file().then_some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("yt-dlp"))
-        .find(|p| p.is_file())
+    let managed = managed_ytdlp_path();
+    if managed.is_file() {
+        return Some(managed);
+    }
+    if let Some(found) = find_in_path("yt-dlp") {
+        return Some(found);
+    }
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local/bin/yt-dlp");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    None
+}
+
+fn parse_semver_dir(name: &str) -> (u32, u32, u32) {
+    let clean = name.trim_start_matches('v');
+    let mut parts = clean.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn find_newest_versioned_bin(root: &Path, suffix: &[&str]) -> Option<PathBuf> {
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let mut candidate = e.path();
+            for part in suffix {
+                candidate.push(part);
+            }
+            candidate.is_file().then_some((name, candidate))
+        })
+        .collect();
+    entries.sort_by_key(|a| std::cmp::Reverse(parse_semver_dir(&a.0)));
+    entries.into_iter().next().map(|(_, p)| p)
+}
+
+/// Locate a supported JavaScript runtime (`deno`, `node`, `bun`, `quickjs`) so `yt-dlp` can solve
+/// YouTube's JS challenges even when launched from a desktop session with a minimal `PATH`.
+pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
+    let home = dirs::home_dir();
+
+    // 1. Deno (yt-dlp's primary recommended runtime)
+    if let Some(p) = find_in_path("deno") {
+        return Some(("deno", p));
+    }
+    if let Some(ref h) = home {
+        for rel in [".deno/bin/deno", ".local/bin/deno"] {
+            let p = h.join(rel);
+            if p.is_file() {
+                return Some(("deno", p));
+            }
+        }
+    }
+    for sys in ["/usr/local/bin/deno", "/usr/bin/deno"] {
+        let p = PathBuf::from(sys);
+        if p.is_file() {
+            return Some(("deno", p));
+        }
+    }
+
+    // 2. Node.js (must be passed explicitly via `--js-runtimes node:<path>`)
+    if let Some(p) = find_in_path("node") {
+        return Some(("node", p));
+    }
+    if let Some(ref h) = home {
+        if let Some(p) = find_newest_versioned_bin(&h.join(".nvm/versions/node"), &["bin", "node"]) {
+            return Some(("node", p));
+        }
+        if let Some(p) = find_newest_versioned_bin(&h.join(".fnm/node-versions"), &["installation", "bin", "node"]) {
+            return Some(("node", p));
+        }
+        let volta = h.join(".volta/bin/node");
+        if volta.is_file() {
+            return Some(("node", volta));
+        }
+    }
+    for sys in ["/usr/local/bin/node", "/usr/bin/node"] {
+        let p = PathBuf::from(sys);
+        if p.is_file() {
+            return Some(("node", p));
+        }
+    }
+
+    // 3. Bun
+    if let Some(p) = find_in_path("bun") {
+        return Some(("bun", p));
+    }
+    if let Some(ref h) = home {
+        for rel in [".bun/bin/bun", ".local/bin/bun"] {
+            let p = h.join(rel);
+            if p.is_file() {
+                return Some(("bun", p));
+            }
+        }
+    }
+
+    // 4. QuickJS
+    if let Some(p) = find_in_path("qjs") {
+        return Some(("quickjs", p));
+    }
+    for sys in ["/usr/local/bin/qjs", "/usr/bin/qjs"] {
+        let p = PathBuf::from(sys);
+        if p.is_file() {
+            return Some(("quickjs", p));
+        }
+    }
+
+    None
+}
+
+async fn read_ytdlp_version(bin: &Path) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(YTDLP_VERSION_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!ver.is_empty()).then_some(ver)
+}
+
+/// Inspect current `yt-dlp`, JS runtime, and `ffmpeg` availability.
+pub async fn ytdlp_status() -> YtdlpStatus {
+    let path = find_ytdlp();
+    let managed = path.as_ref().is_some_and(|p| *p == managed_ytdlp_path());
+    let version = match &path {
+        Some(p) => read_ytdlp_version(p).await,
+        None => None,
+    };
+    YtdlpStatus {
+        available: path.is_some(),
+        managed,
+        path: path.map(|p| p.to_string_lossy().into_owned()),
+        version,
+        js_runtime: find_js_runtime().map(|(name, _)| name.to_string()),
+        ffmpeg_available: find_ffmpeg().is_some(),
+    }
+}
+
+fn parse_sha256sums(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
+        if name == asset && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn resolve_ytdlp_release_base(client: &Client) -> String {
+    let Ok(resp) = client
+        .head(YTDLP_RELEASES_LATEST_URL)
+        .header(reqwest::header::USER_AGENT, crate::probe::DEFAULT_USER_AGENT)
+        .send()
+        .await
+    else {
+        return YTDLP_LATEST_DOWNLOAD_BASE.to_string();
+    };
+    let final_url = resp.url().as_str();
+    if let Some((_, tag)) = final_url.rsplit_once("/releases/tag/") {
+        let tag = tag.trim_matches('/');
+        if !tag.is_empty() && !tag.contains('/') {
+            return format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}");
+        }
+    }
+    YTDLP_LATEST_DOWNLOAD_BASE.to_string()
+}
+
+/// Download, SHA2-256 verify, smoke-test, and atomically install `yt-dlp` from `base_url` to `dest`.
+pub async fn install_ytdlp_from_base_url(
+    client: &Client,
+    base_url: &str,
+    dest: &Path,
+    asset: &str,
+) -> Result<String> {
+    let lock = YTDLP_INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    let base = base_url.trim_end_matches('/');
+    let sums_url = format!("{base}/SHA2-256SUMS");
+    let bin_url = format!("{base}/{asset}");
+
+    info!(asset, base, "Downloading yt-dlp checksums");
+    let sums_resp = client
+        .get(&sums_url)
+        .header(reqwest::header::USER_AGENT, crate::probe::DEFAULT_USER_AGENT)
+        .send()
+        .await?
+        .error_for_status()?;
+    let sums_text = sums_resp.text().await?;
+    let expected_sha = parse_sha256sums(&sums_text, asset).ok_or_else(|| {
+        LinuxDmError::Internal(format!(
+            "Could not find a valid SHA-256 checksum for '{asset}' in yt-dlp release checksums"
+        ))
+    })?;
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let part = dest.with_extension(format!("part.{}", std::process::id()));
+
+    info!(asset, "Downloading standalone yt-dlp binary");
+    let bin_resp = client
+        .get(&bin_url)
+        .header(reqwest::header::USER_AGENT, crate::probe::DEFAULT_USER_AGENT)
+        .send()
+        .await?
+        .error_for_status()?;
+    if let Some(len) = bin_resp.content_length() {
+        if len > MAX_YTDLP_BINARY_BYTES {
+            return Err(LinuxDmError::Internal(format!(
+                "Refusing oversized yt-dlp binary ({len} bytes)"
+            )));
+        }
+    }
+
+    let mut file = std::fs::File::create(&part)?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut stream = bin_resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(e.into());
+            }
+        };
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_YTDLP_BINARY_BYTES {
+            let _ = std::fs::remove_file(&part);
+            return Err(LinuxDmError::Internal("yt-dlp download exceeded size limit".into()));
+        }
+        hasher.update(&chunk);
+        if let Err(e) = file.write_all(&chunk) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if actual_sha != expected_sha {
+        let _ = std::fs::remove_file(&part);
+        return Err(LinuxDmError::ChecksumMismatch {
+            algorithm: "sha256".into(),
+            expected: expected_sha,
+            actual: actual_sha,
+        });
+    }
+
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
+    let Some(version) = read_ytdlp_version(&part).await else {
+        let _ = std::fs::remove_file(&part);
+        return Err(LinuxDmError::Internal(
+            "Downloaded yt-dlp binary failed verification (`--version` did not succeed)".into(),
+        ));
+    };
+
+    std::fs::rename(&part, dest)?;
+    info!(version = %version, path = %dest.display(), "Installed managed yt-dlp");
+    Ok(version)
+}
+
+/// Download (or update) LinuxDM's managed `yt-dlp` binary into `~/.local/share/linuxdm/bin/yt-dlp`.
+pub async fn install_or_update_ytdlp(settings: &AppSettings) -> Result<YtdlpStatus> {
+    let client = build_http_client(&settings.proxy)?;
+    let base_url = resolve_ytdlp_release_base(&client).await;
+    let dest = managed_ytdlp_path();
+    let version = install_ytdlp_from_base_url(&client, &base_url, &dest, ytdlp_asset_name()).await?;
+    Ok(YtdlpStatus {
+        available: true,
+        managed: true,
+        path: Some(dest.to_string_lossy().into_owned()),
+        version: Some(version),
+        js_runtime: find_js_runtime().map(|(name, _)| name.to_string()),
+        ffmpeg_available: find_ffmpeg().is_some(),
+    })
 }
 
 // =====================================================================================
@@ -341,42 +681,72 @@ pub async fn run_ytdlp(
         .map(|c| CookieFile::create(page_url, c))
         .transpose()?;
 
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(["-J", "--no-playlist", "--no-progress"]);
-    if let Some(cf) = &cookie_file {
-        cmd.arg("--cookies").arg(&cf.0);
-    }
-    // Proxy through the environment so credentials stay off the command line.
-    match settings.proxy.mode {
-        ProxyMode::System => {}
-        ProxyMode::None => {
-            cmd.args(["--proxy", ""]);
+    let js_runtime = find_js_runtime();
+    let run_once = |with_js: bool| {
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(["-J", "--no-playlist", "--no-progress"]);
+        if with_js {
+            if let Some((rt_name, ref rt_path)) = js_runtime {
+                cmd.arg("--js-runtimes")
+                    .arg(format!("{rt_name}:{}", rt_path.display()));
+            }
         }
-        ProxyMode::Manual => {
-            if let Some(p) = settings.proxy.url.as_deref().filter(|p| !p.trim().is_empty()) {
-                let mut proxy = Url::parse(p.trim()).map_err(|e| LinuxDmError::InvalidUrl(format!("Invalid proxy URL: {e}")))?;
-                if let (Some(u), Some(pw)) = (&settings.proxy.username, &settings.proxy.password) {
-                    if !u.is_empty() {
-                        let _ = proxy.set_username(u);
-                        let _ = proxy.set_password(Some(pw));
+        if let Some(cf) = &cookie_file {
+            cmd.arg("--cookies").arg(&cf.0);
+        }
+        // Proxy through the environment so credentials stay off the command line.
+        match settings.proxy.mode {
+            ProxyMode::System => {}
+            ProxyMode::None => {
+                cmd.args(["--proxy", ""]);
+            }
+            ProxyMode::Manual => {
+                if let Some(p) = settings.proxy.url.as_deref().filter(|p| !p.trim().is_empty()) {
+                    if let Ok(mut proxy) = Url::parse(p.trim()) {
+                        if let (Some(u), Some(pw)) = (&settings.proxy.username, &settings.proxy.password) {
+                            if !u.is_empty() {
+                                let _ = proxy.set_username(u);
+                                let _ = proxy.set_password(Some(pw));
+                            }
+                        }
+                        for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+                            cmd.env(var, proxy.as_str());
+                        }
                     }
-                }
-                for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-                    cmd.env(var, proxy.as_str());
                 }
             }
         }
-    }
-    cmd.arg("--").arg(page_url);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        cmd.arg("--").arg(page_url);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    };
 
-    debug!(host = parsed.host_str().unwrap_or(""), "Running yt-dlp extraction");
-    let output = tokio::time::timeout(EXTRACT_TIMEOUT, cmd.output())
+    // Validate manual proxy URL up front so invalid proxy config surfaces cleanly.
+    if matches!(settings.proxy.mode, ProxyMode::Manual) {
+        if let Some(p) = settings.proxy.url.as_deref().filter(|p| !p.trim().is_empty()) {
+            let _ = Url::parse(p.trim())
+                .map_err(|e| LinuxDmError::InvalidUrl(format!("Invalid proxy URL: {e}")))?;
+        }
+    }
+
+    debug!(host = parsed.host_str().unwrap_or(""), js_runtime = ?js_runtime.as_ref().map(|(n, _)| *n), "Running yt-dlp extraction");
+    let mut output = tokio::time::timeout(EXTRACT_TIMEOUT, run_once(true).output())
         .await
         .map_err(|_| LinuxDmError::Unsupported("yt-dlp took too long to read the page".into()))??;
+
+    // Fallback for older distro yt-dlp releases that don't support `--js-runtimes`.
+    if !output.status.success() && js_runtime.is_some() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("no such option: --js-runtimes") {
+            debug!("Retrying yt-dlp without --js-runtimes for legacy version");
+            output = tokio::time::timeout(EXTRACT_TIMEOUT, run_once(false).output())
+                .await
+                .map_err(|_| LinuxDmError::Unsupported("yt-dlp took too long to read the page".into()))??;
+        }
+    }
     drop(cookie_file);
 
     if !output.status.success() {
@@ -432,7 +802,20 @@ pub async fn probe_media(
     referrer: Option<&str>,
     secrets: Option<&DownloadSecrets>,
 ) -> Result<StreamInfo> {
-    if detect_stream_kind(url, None).is_some() {
+    probe_media_with_hint(client, settings, url, None, referrer, secrets).await
+}
+
+pub async fn probe_media_with_hint(
+    client: &Client,
+    settings: &AppSettings,
+    url: &str,
+    kind_hint: Option<StreamKind>,
+    referrer: Option<&str>,
+    secrets: Option<&DownloadSecrets>,
+) -> Result<StreamInfo> {
+    if matches!(kind_hint, Some(StreamKind::Hls | StreamKind::Dash))
+        || detect_stream_kind(url, None).is_some()
+    {
         return probe_stream(client, url, referrer, secrets).await;
     }
     if find_ytdlp().is_none() {
@@ -637,5 +1020,25 @@ mod tests {
             cookie_header_from_ytdlp("a=1; Domain=.x.com; Path=/; Secure; b=2; Expires=123").as_deref(),
             Some("a=1; b=2")
         );
+    }
+
+    #[test]
+    fn parses_sha256sums_lines() {
+        let valid_hash = "a".repeat(64);
+        let other_hash = "b".repeat(64);
+        let sums = format!(
+            "\n{other_hash}  yt-dlp_macos\n{valid_hash} *yt-dlp_linux\nshort_hash yt-dlp_linux_aarch64\n"
+        );
+        assert_eq!(parse_sha256sums(&sums, "yt-dlp_linux").as_deref(), Some(valid_hash.as_str()));
+        assert_eq!(parse_sha256sums(&sums, "yt-dlp_macos").as_deref(), Some(other_hash.as_str()));
+        assert_eq!(parse_sha256sums(&sums, "yt-dlp_linux_aarch64"), None);
+        assert_eq!(parse_sha256sums(&sums, "missing"), None);
+    }
+
+    #[test]
+    fn semver_dir_ordering_prefers_newest_node() {
+        assert!(parse_semver_dir("v22.16.0") > parse_semver_dir("v20.9.1"));
+        assert!(parse_semver_dir("v22.16.0") > parse_semver_dir("v18.20.4"));
+        assert!(parse_semver_dir("v22.16.0") > parse_semver_dir("v22.4.9"));
     }
 }

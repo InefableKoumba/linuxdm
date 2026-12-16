@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AlertCircle, CheckCircle2, Info, Search } from "lucide-react";
 import { api } from "../api";
 import { formatBytes } from "../format";
 import type {
@@ -27,8 +28,12 @@ function looksLikeStream(url: string, mime?: string | null): boolean {
 function variantDetails(v: StreamVariant): string {
   const parts: string[] = [];
   if (v.width && v.height) parts.push(`${v.width}×${v.height}`);
-  if (v.bandwidth) parts.push(`${(v.bandwidth / 1_000_000).toFixed(v.bandwidth < 1_000_000 ? 2 : 1)} Mbps`);
-  if (v.codecs) parts.push(v.codecs.split(",").map((c) => c.trim().split(".")[0]).join(" + "));
+  if (v.bandwidth) {
+    parts.push(`${(v.bandwidth / 1_000_000).toFixed(v.bandwidth < 1_000_000 ? 2 : 1)} Mbps`);
+  }
+  if (v.codecs) {
+    parts.push(v.codecs.split(",").map((c) => c.trim().split(".")[0]).join(" + "));
+  }
   if (v.audio_label) parts.push(`audio: ${v.audio_label}`);
   return parts.join(" • ");
 }
@@ -39,7 +44,9 @@ function formatDuration(secs: number | null): string {
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
+    : `${m}:${String(r).padStart(2, "0")}`;
 }
 
 interface NewDownloadModalProps {
@@ -84,7 +91,7 @@ export function NewDownloadModal({
     setFileName(initialRequest?.file_name ?? "");
     setSaveDir(initialRequest?.save_dir ?? settings.default_save_dir);
     setConnections(initialRequest?.connections ?? settings.default_connections);
-    setQueueId(initialRequest?.queue_id ?? 1);
+    setQueueId(initialRequest?.queue_id ?? queues[0]?.id ?? 1);
     setChecksumType(initialRequest?.checksum_type ?? "");
     setChecksum(initialRequest?.checksum ?? "");
     setAuthUser("");
@@ -99,7 +106,6 @@ export function NewDownloadModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialRequest, settings]);
 
-  /** Returns false when the URL has no stream (the caller may fall back to a plain file). */
   const loadStream = async (target: string, quiet = false): Promise<boolean> => {
     setProbing(true);
     setError(null);
@@ -113,11 +119,12 @@ export function NewDownloadModal({
       );
       setStreamInfo(info);
       setProbe(null);
-      // Keep the quality the browser already picked, if any.
       const wanted = initialRequest?.stream;
       const idx = wanted
         ? info.variants.findIndex(
-            (v) => v.video_id === (wanted.video_id ?? null) && v.audio_id === (wanted.audio_id ?? null),
+            (v) =>
+              v.video_id === (wanted.video_id ?? null) &&
+              v.audio_id === (wanted.audio_id ?? null),
           )
         : -1;
       setVariantIdx(idx >= 0 ? idx : 0);
@@ -152,7 +159,6 @@ export function NewDownloadModal({
         await loadStream(url.trim());
         return;
       }
-      // A web page (e.g. YouTube): ask for its video formats (needs yt-dlp), else keep the file info.
       if ((res.mime ?? "").startsWith("text/html")) {
         setProbing(false);
         if (await loadStream(url.trim(), true)) return;
@@ -171,12 +177,12 @@ export function NewDownloadModal({
 
   const submitWith = async (startNow: boolean) => {
     if (!url.trim()) {
-      setError("Please enter a valid HTTP or HTTPS URL.");
+      setError("Enter a valid HTTP or HTTPS download URL.");
       return;
     }
     const variant = streamInfo?.variants[variantIdx];
     if (streamInfo && (streamInfo.drm_protected || streamInfo.is_live || !variant)) {
-      setError("This stream can't be downloaded.");
+      setError("This stream cannot be downloaded.");
       return;
     }
     setSubmitting(true);
@@ -237,7 +243,7 @@ export function NewDownloadModal({
             type="button"
             className="btn"
             disabled={submitting}
-            onClick={() => submitWith(false)}
+            onClick={() => void submitWith(false)}
           >
             Download Later
           </button>
@@ -245,20 +251,27 @@ export function NewDownloadModal({
             type="button"
             className="btn btn-primary"
             disabled={submitting}
-            onClick={() => submitWith(true)}
+            onClick={() => void submitWith(true)}
           >
             Start Now
           </button>
         </>
       }
     >
-      {error && <div className="notice-box">{error}</div>}
+      {error && (
+        <div className="notice-box error" role="alert">
+          <AlertCircle size={15} aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
       <div className="form-grid">
         <div className="field full">
           <label htmlFor="nd-url">Download URL</label>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div className="field-inline">
             <input
               id="nd-url"
+              className="mono"
               type="url"
               autoFocus
               placeholder="https://example.com/archive.iso"
@@ -273,8 +286,9 @@ export function NewDownloadModal({
               type="button"
               className="btn"
               disabled={probing || !url.trim()}
-              onClick={handleProbe}
+              onClick={() => void handleProbe()}
             >
+              <Search size={13} aria-hidden="true" />
               {probing ? "Probing…" : "Check"}
             </button>
           </div>
@@ -283,8 +297,13 @@ export function NewDownloadModal({
         {probe && (
           <div className="field full">
             <div className="notice-box info">
-              Size: <strong>{formatBytes(probe.size)}</strong> •{" "}
-              {probe.resumable ? "Multi-connection resume supported" : "Resume not supported (single connection)"}
+              <CheckCircle2 size={15} aria-hidden="true" />
+              <span>
+                Size: <strong className="tabular">{formatBytes(probe.size)}</strong> •{" "}
+                {probe.resumable
+                  ? "Multi-connection HTTP Range supported"
+                  : "Single connection only (resume not supported)"}
+              </span>
             </div>
           </div>
         )}
@@ -299,15 +318,24 @@ export function NewDownloadModal({
               {streamInfo.duration_secs ? ` (${formatDuration(streamInfo.duration_secs)})` : ""}
             </label>
             {streamInfo.drm_protected ? (
-              <div className="notice-box">
-                This stream is DRM-protected. LinuxDM does not download DRM-protected media.
+              <div className="notice-box error">
+                <AlertCircle size={15} aria-hidden="true" />
+                <span>
+                  This stream is DRM-protected. LinuxDM does not download DRM-protected media.
+                </span>
               </div>
             ) : streamInfo.is_live ? (
-              <div className="notice-box">Live streams can&apos;t be downloaded yet; only finished videos can.</div>
+              <div className="notice-box">
+                <Info size={15} aria-hidden="true" />
+                <span>Live streams cannot be downloaded yet; only finished videos are supported.</span>
+              </div>
             ) : (
               <div className="quality-list" role="radiogroup" aria-label="Stream quality">
                 {streamInfo.variants.map((v, i) => (
-                  <label key={`${v.video_id}-${v.audio_id}-${i}`} className={`quality-option${i === variantIdx ? " selected" : ""}`}>
+                  <label
+                    key={`${v.video_id}-${v.audio_id}-${i}`}
+                    className={`quality-option${i === variantIdx ? " selected" : ""}`}
+                  >
                     <input
                       type="radio"
                       name="nd-quality"
@@ -327,8 +355,10 @@ export function NewDownloadModal({
               streamInfo.variants[variantIdx]?.video_id &&
               streamInfo.variants[variantIdx]?.audio_id && (
                 <div className="notice-box">
-                  This quality has separate video and audio tracks. Install <code>ffmpeg</code> so LinuxDM
-                  can merge them.
+                  <AlertCircle size={15} aria-hidden="true" />
+                  <span>
+                    This quality has separate video and audio tracks. Install <code className="mono">ffmpeg</code> so LinuxDM can merge them.
+                  </span>
                 </div>
               )}
           </div>
@@ -348,20 +378,26 @@ export function NewDownloadModal({
           <label htmlFor="nd-savedir">Save Folder</label>
           <input
             id="nd-savedir"
+            className="mono"
             value={saveDir}
             onChange={(e) => setSaveDir(e.target.value)}
           />
         </div>
 
         <div className="field">
-          <label htmlFor="nd-conns">{streamInfo ? "Parallel chunk downloads (1–16)" : "Connections (1–32)"}</label>
+          <label htmlFor="nd-conns">
+            {streamInfo ? "Parallel chunk downloads (1–16)" : "Connections (1–32)"}
+          </label>
           <input
             id="nd-conns"
+            className="tabular"
             type="number"
             min={1}
             max={32}
             value={connections}
-            onChange={(e) => setConnections(Math.max(1, Math.min(32, Number(e.target.value) || 1)))}
+            onChange={(e) =>
+              setConnections(Math.max(1, Math.min(32, Number(e.target.value) || 1)))
+            }
           />
         </div>
 
@@ -399,6 +435,7 @@ export function NewDownloadModal({
           <label htmlFor="nd-csum">Expected Hex Digest</label>
           <input
             id="nd-csum"
+            className="mono"
             placeholder="Optional hex checksum"
             value={checksum}
             disabled={!checksumType}

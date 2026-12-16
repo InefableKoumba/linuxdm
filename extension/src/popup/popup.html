@@ -2,6 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>LinuxDM</title>
     <link rel="stylesheet" href="./popup.css" />
@@ -9,7 +10,14 @@
   <body>
     <header class="head">
       <div class="brand">
-        <img src="../../icons/icon-48.png" alt="" width="22" height="22" />
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="4" fill="var(--signal-primary)" />
+          <rect x="6" y="5.5" width="4.5" height="2.2" rx="0.75" fill="#FFFFFF" opacity="0.92" />
+          <rect x="11.75" y="5.5" width="4.5" height="2.2" rx="0.75" fill="#FFFFFF" opacity="0.72" />
+          <rect x="17.5" y="5.5" width="4.5" height="2.2" rx="0.75" fill="#FFFFFF" opacity="0.92" />
+          <path d="M14 9.75V18.25M14 18.25L9.75 14M14 18.25L18.25 14" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="square" />
+          <rect x="6" y="21" width="16" height="2.2" rx="0.75" fill="#FFFFFF" />
+        </svg>
         <h1>LinuxDM</h1>
       </div>
       <label class="toggle">
@@ -20,27 +28,33 @@
 
     <main class="content">
       <div id="status-card" class="status-card">
-        <span id="status-dot" class="dot"></span>
-        <div>
-          <div id="status-title" class="status-title">Checking connection…</div>
-          <div id="status-detail" class="status-detail"></div>
+        <div class="status-top">
+          <span id="status-dot" class="dot" aria-hidden="true"></span>
+          <div class="status-body">
+            <div id="status-title" class="status-title">Checking connection…</div>
+            <div id="status-detail" class="status-detail"></div>
+          </div>
+        </div>
+        <div id="telemetry-strip" class="telemetry-strip" hidden>
+          <span id="telemetry-rate" class="telemetry-rate">0 B/s</span>
+          <span id="telemetry-active" class="telemetry-active">Idle</span>
         </div>
       </div>
 
       <section id="media-section" class="media" hidden>
         <h2>Videos on this page</h2>
         <div id="media-list" class="media-list"></div>
-        <div id="media-status" class="media-status"></div>
+        <div id="media-status" class="media-status" role="status"></div>
       </section>
 
       <p class="hint">
-        Tip: hold <kbd>Alt</kbd> while clicking a link to download with the browser instead.
+        Hold <kbd>Alt</kbd> while clicking a link to download with the browser instead.
       </p>
     </main>
 
     <footer class="foot">
       <button id="recheck-btn" type="button" class="btn">Refresh Status</button>
-      <button id="options-btn" type="button" class="btn primary">Capture Rules</button>
+      <button id="options-btn" type="button" class="btn">Capture Rules</button>
     </footer>
 
     <script type="module" src="./popup.ts"></script>

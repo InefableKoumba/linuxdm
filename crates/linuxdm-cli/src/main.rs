@@ -107,6 +107,10 @@ enum Commands {
 
     /// Show browser integration status
     BrowserStatus,
+
+    /// Install or update LinuxDM's managed yt-dlp binary (for YouTube & 1,000+ video sites)
+    #[command(alias = "update-ytdlp")]
+    InstallYtdlp,
 }
 
 #[tokio::main]
@@ -403,6 +407,24 @@ async fn main() -> Result<()> {
                     b.installed_system,
                     b.sandboxed_warning.unwrap_or_default()
                 );
+            }
+        }
+
+        Commands::InstallYtdlp => {
+            let settings = Database::open(&db_path)
+                .and_then(|db| db.load_settings())
+                .unwrap_or_default();
+            println!("Downloading and verifying standalone yt-dlp...");
+            let status = linuxdm_core::extract::install_or_update_ytdlp(&settings).await?;
+            println!(
+                "Installed yt-dlp {} at {}",
+                status.version.as_deref().unwrap_or("unknown"),
+                status.path.as_deref().unwrap_or("")
+            );
+            if let Some(rt) = status.js_runtime {
+                println!("Detected JS runtime for YouTube challenges: {rt}");
+            } else {
+                println!("Tip: install deno or node so YouTube JS challenges work for all qualities.");
             }
         }
     }
