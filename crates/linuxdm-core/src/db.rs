@@ -8,11 +8,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Default SQLite database path: `~/.local/share/linuxdm/linuxdm.db`.
+/// Default SQLite database path: `~/.local/share/linuxdm/linuxdm.db` (or `%LOCALAPPDATA%\linuxdm\linuxdm.db` on Windows).
 pub fn default_db_path() -> PathBuf {
     dirs::data_local_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("linuxdm")
         .join("linuxdm.db")
 }

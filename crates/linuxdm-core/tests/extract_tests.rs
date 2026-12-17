@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Web-page downloads through yt-dlp, end to end, with a fake `yt-dlp` script that lists
 //! formats served by a local HTTP server. Skipped when ffmpeg is not installed.
 

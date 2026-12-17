@@ -384,11 +384,21 @@ async fn main() -> Result<()> {
             host_bin,
         } => {
             let bin = host_bin.unwrap_or_else(|| {
+                let host_name = format!("linuxdm-host{}", std::env::consts::EXE_SUFFIX);
                 std::env::current_exe()
                     .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("linuxdm-host")))
+                    .and_then(|p| p.parent().map(|d| d.join(&host_name)))
                     .filter(|p| p.exists())
-                    .unwrap_or_else(|| PathBuf::from("/usr/bin/linuxdm-host"))
+                    .unwrap_or_else(|| {
+                        #[cfg(windows)]
+                        {
+                            PathBuf::from(&host_name)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            PathBuf::from("/usr/bin/linuxdm-host")
+                        }
+                    })
             });
             let installed = install_user_manifests(&bin, &browsers, &extension_id)?;
             println!("Installed {} native messaging host manifest(s):", installed.len());
@@ -453,14 +463,20 @@ async fn run_native_host_loop(socket_path: &PathBuf) {
             Ok(r) => r,
             Err(_) => {
                 // Attempt starting background daemon and retry for 5s
-                let _ = std::process::Command::new(
-                    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("linuxdm")),
-                )
-                .arg("daemon")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+                let mut cmd = std::process::Command::new(
+                    std::env::current_exe()
+                        .unwrap_or_else(|_| PathBuf::from(format!("linuxdm{}", std::env::consts::EXE_SUFFIX))),
+                );
+                cmd.arg("daemon")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000 | 0x0000_0008);
+                }
+                let _ = cmd.spawn();
 
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut res = None;

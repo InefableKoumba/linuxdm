@@ -4,9 +4,11 @@ use linuxdm_core::db::Database;
 use linuxdm_core::engine::{backoff_duration, compute_initial_segment_count, is_retryable_status, parse_retry_after};
 use linuxdm_core::filename::{
     classify_file, filename_from_url, parse_content_disposition, resolve_filename_conflict,
-    safe_destination_path, sanitize_filename,
+    safe_destination_path, sanitize_filename, sanitize_windows_filename,
 };
-use linuxdm_core::ipc::{read_native_message, write_native_message, MAX_IPC_MESSAGE_BYTES};
+use linuxdm_core::ipc::{
+    read_native_message, windows_pipe_name_for_path, write_native_message, MAX_IPC_MESSAGE_BYTES,
+};
 use linuxdm_core::models::{
     AppSettings, Category, ChecksumType, Download, DownloadSecrets, DownloadStatus,
     FileConflictPolicy, Segment,
@@ -58,6 +60,26 @@ fn test_filename_sanitization_and_path_traversal() {
     let safe = safe_destination_path(tmp.path(), "../../.bashrc").unwrap();
     assert_eq!(safe, tmp.path().join(".bashrc"));
     assert_eq!(safe.parent(), Some(tmp.path()));
+
+    // Windows NTFS filename rules: illegal chars, trailing dots/spaces, and reserved DOS device names
+    assert_eq!(
+        sanitize_windows_filename("Batman: Knightfall? \"Part 2\" | <HD>.mp4"),
+        "Batman_ Knightfall_ _Part 2_ _ _HD_.mp4"
+    );
+    assert_eq!(sanitize_windows_filename("trailing.dots..  "), "trailing.dots");
+    assert_eq!(sanitize_windows_filename("CON"), "_CON");
+    assert_eq!(sanitize_windows_filename("nul.txt"), "_nul.txt");
+    assert_eq!(sanitize_windows_filename("COM1.mp4"), "_COM1.mp4");
+    assert_eq!(sanitize_windows_filename("..."), "download");
+
+    // Windows Named Pipe path normalization
+    assert_eq!(
+        windows_pipe_name_for_path(Path::new(r"\\.\pipe\linuxdm-ipc-alice")),
+        r"\\.\pipe\linuxdm-ipc-alice"
+    );
+    let mapped = windows_pipe_name_for_path(Path::new(r"C:\Temp\ipc.sock"));
+    assert!(mapped.starts_with(r"\\.\pipe\linuxdm-ipc-"), "{mapped}");
+    assert_eq!(mapped, windows_pipe_name_for_path(Path::new(r"C:\Temp\ipc.sock")));
 }
 
 #[test]

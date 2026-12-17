@@ -78,6 +78,8 @@ async fn relay_with_autostart(socket_path: &Path, raw_msg: &[u8]) -> Vec<u8> {
 fn spawn_linuxdm_background() -> io::Result<()> {
     // Candidate binaries in priority order: explicit env override, sibling GUI binary, sibling CLI daemon, PATH
     let mut candidates: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    let app_bin = format!("linuxdm-app{}", std::env::consts::EXE_SUFFIX);
+    let cli_bin = format!("linuxdm{}", std::env::consts::EXE_SUFFIX);
 
     if let Ok(custom) = std::env::var("LINUXDM_APP_BIN") {
         candidates.push((PathBuf::from(custom), vec!["--background"]));
@@ -85,24 +87,30 @@ fn spawn_linuxdm_background() -> io::Result<()> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push((dir.join("linuxdm-app"), vec!["--background"]));
-            candidates.push((dir.join("linuxdm"), vec!["daemon"]));
+            candidates.push((dir.join(&app_bin), vec!["--background"]));
+            candidates.push((dir.join(&cli_bin), vec!["daemon"]));
         }
     }
 
-    candidates.push((PathBuf::from("linuxdm-app"), vec!["--background"]));
-    candidates.push((PathBuf::from("linuxdm"), vec!["daemon"]));
+    candidates.push((PathBuf::from(&app_bin), vec!["--background"]));
+    candidates.push((PathBuf::from(&cli_bin), vec!["daemon"]));
 
     let mut last_err = io::Error::new(io::ErrorKind::NotFound, "No LinuxDM binary found");
 
     for (bin, args) in candidates {
-        let res = Command::new(&bin)
-            .args(&args)
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match res {
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+        match cmd.spawn() {
             Ok(_child) => return Ok(()),
             Err(e) => last_err = e,
         }

@@ -133,7 +133,61 @@ pub fn sanitize_filename(raw: &str) -> String {
         return "download".to_string();
     }
 
-    truncate_utf8_preserving_ext(trimmed, 240)
+    #[cfg(windows)]
+    let normalized = sanitize_windows_filename(trimmed);
+    #[cfg(not(windows))]
+    let normalized = trimmed.to_string();
+
+    truncate_utf8_preserving_ext(&normalized, 240)
+}
+
+/// Normalize a single filename segment so it is valid on Windows NTFS/FAT filesystems:
+/// replaces `<>:"|?*`, trims trailing dots/spaces, and avoids reserved DOS device names.
+pub fn sanitize_windows_filename(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            other => other,
+        })
+        .collect();
+    while out.ends_with(['.', ' ']) {
+        out.pop();
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        return "download".to_string();
+    }
+    let stem = out.split('.').next().unwrap_or(&out);
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        out.insert(0, '_');
+    }
+    out
 }
 
 fn truncate_utf8_preserving_ext(name: &str, max_bytes: usize) -> String {

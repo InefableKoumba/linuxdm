@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -50,35 +51,55 @@ pub struct YtdlpStatus {
     pub ffmpeg_available: bool,
 }
 
-/// Path where LinuxDM stores its self-managed standalone `yt-dlp` binary:
-/// `~/.local/share/linuxdm/bin/yt-dlp`.
-pub fn managed_ytdlp_path() -> PathBuf {
+/// Directory where LinuxDM stores self-managed helper binaries (`yt-dlp`, optional `ffmpeg`):
+/// `~/.local/share/linuxdm/bin` on Linux/macOS or `%LOCALAPPDATA%\linuxdm\bin` on Windows.
+pub fn managed_bin_dir() -> PathBuf {
     dirs::data_local_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join("linuxdm")
         .join("bin")
-        .join("yt-dlp")
 }
 
-/// Release asset name on GitHub for the current Linux CPU architecture.
+/// Path where LinuxDM stores its self-managed standalone `yt-dlp` binary.
+pub fn managed_ytdlp_path() -> PathBuf {
+    managed_bin_dir().join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Release asset name on GitHub for the current OS & CPU architecture.
 pub fn ytdlp_asset_name() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "yt-dlp_linux",
-        "aarch64" => "yt-dlp_linux_aarch64",
-        "arm" => "yt-dlp_linux_armv7l",
-        _ => "yt-dlp",
+    #[cfg(windows)]
+    {
+        match std::env::consts::ARCH {
+            "x86" => "yt-dlp_x86.exe",
+            "aarch64" => "yt-dlp_arm64.exe",
+            _ => "yt-dlp.exe",
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "yt-dlp_macos"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match std::env::consts::ARCH {
+            "x86_64" => "yt-dlp_linux",
+            "aarch64" => "yt-dlp_linux_aarch64",
+            "arm" => "yt-dlp_linux_armv7l",
+            _ => "yt-dlp",
+        }
     }
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
+    let bin_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&bin_name))
         .find(|p| p.is_file())
 }
 
-/// Locate yt-dlp: `$LINUXDM_YTDLP`, else LinuxDM's managed binary, else `PATH`, else `~/.local/bin/yt-dlp`.
+/// Locate yt-dlp: `$LINUXDM_YTDLP`, else LinuxDM's managed binary, else `PATH`, else common user paths.
 pub fn find_ytdlp() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LINUXDM_YTDLP").map(PathBuf::from) {
         return p.is_file().then_some(p);
@@ -90,10 +111,26 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     if let Some(found) = find_in_path("yt-dlp") {
         return Some(found);
     }
+    #[cfg(unix)]
     if let Some(home) = dirs::home_dir() {
         let local_bin = home.join(".local/bin/yt-dlp");
         if local_bin.is_file() {
             return Some(local_bin);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            let winget = local.join("Microsoft").join("WinGet").join("Links").join("yt-dlp.exe");
+            if winget.is_file() {
+                return Some(winget);
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let scoop = home.join("scoop").join("shims").join("yt-dlp.exe");
+            if scoop.is_file() {
+                return Some(scoop);
+            }
         }
     }
     None
@@ -130,23 +167,42 @@ fn find_newest_versioned_bin(root: &Path, suffix: &[&str]) -> Option<PathBuf> {
 /// YouTube's JS challenges even when launched from a desktop session with a minimal `PATH`.
 pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
     let home = dirs::home_dir();
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let exe = |name: &str| format!("{name}{suffix}");
 
     // 1. Deno (yt-dlp's primary recommended runtime)
     if let Some(p) = find_in_path("deno") {
         return Some(("deno", p));
     }
     if let Some(ref h) = home {
-        for rel in [".deno/bin/deno", ".local/bin/deno"] {
-            let p = h.join(rel);
+        for p in [
+            h.join(".deno").join("bin").join(exe("deno")),
+            h.join(".local").join("bin").join(exe("deno")),
+        ] {
             if p.is_file() {
                 return Some(("deno", p));
             }
         }
+        #[cfg(windows)]
+        {
+            let scoop = h.join("scoop").join("shims").join("deno.exe");
+            if scoop.is_file() {
+                return Some(("deno", scoop));
+            }
+        }
     }
+    #[cfg(unix)]
     for sys in ["/usr/local/bin/deno", "/usr/bin/deno"] {
         let p = PathBuf::from(sys);
         if p.is_file() {
             return Some(("deno", p));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        let winget = local.join("Microsoft").join("WinGet").join("Links").join("deno.exe");
+        if winget.is_file() {
+            return Some(("deno", winget));
         }
     }
 
@@ -155,21 +211,46 @@ pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
         return Some(("node", p));
     }
     if let Some(ref h) = home {
-        if let Some(p) = find_newest_versioned_bin(&h.join(".nvm/versions/node"), &["bin", "node"]) {
+        if let Some(p) = find_newest_versioned_bin(&h.join(".nvm/versions/node"), &["bin", &exe("node")]) {
             return Some(("node", p));
         }
-        if let Some(p) = find_newest_versioned_bin(&h.join(".fnm/node-versions"), &["installation", "bin", "node"]) {
+        if let Some(p) = find_newest_versioned_bin(&h.join(".fnm/node-versions"), &["installation", "bin", &exe("node")]) {
             return Some(("node", p));
         }
-        let volta = h.join(".volta/bin/node");
+        let volta = h.join(".volta").join("bin").join(exe("node"));
         if volta.is_file() {
             return Some(("node", volta));
         }
+        #[cfg(windows)]
+        {
+            let scoop = h.join("scoop").join("shims").join("node.exe");
+            if scoop.is_file() {
+                return Some(("node", scoop));
+            }
+        }
     }
+    #[cfg(unix)]
     for sys in ["/usr/local/bin/node", "/usr/bin/node"] {
         let p = PathBuf::from(sys);
         if p.is_file() {
             return Some(("node", p));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(roaming) = dirs::data_dir() {
+            if let Some(p) = find_newest_versioned_bin(&roaming.join("nvm"), &["node.exe"]) {
+                return Some(("node", p));
+            }
+        }
+        for sys in [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files (x86)\nodejs\node.exe",
+        ] {
+            let p = PathBuf::from(sys);
+            if p.is_file() {
+                return Some(("node", p));
+            }
         }
     }
 
@@ -178,8 +259,10 @@ pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
         return Some(("bun", p));
     }
     if let Some(ref h) = home {
-        for rel in [".bun/bin/bun", ".local/bin/bun"] {
-            let p = h.join(rel);
+        for p in [
+            h.join(".bun").join("bin").join(exe("bun")),
+            h.join(".local").join("bin").join(exe("bun")),
+        ] {
             if p.is_file() {
                 return Some(("bun", p));
             }
@@ -190,6 +273,7 @@ pub fn find_js_runtime() -> Option<(&'static str, PathBuf)> {
     if let Some(p) = find_in_path("qjs") {
         return Some(("quickjs", p));
     }
+    #[cfg(unix)]
     for sys in ["/usr/local/bin/qjs", "/usr/bin/qjs"] {
         let p = PathBuf::from(sys);
         if p.is_file() {
@@ -207,6 +291,10 @@ async fn read_ytdlp_version(bin: &Path) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
     let output = tokio::time::timeout(YTDLP_VERSION_TIMEOUT, cmd.output())
         .await
         .ok()?
@@ -300,7 +388,11 @@ pub async fn install_ytdlp_from_base_url(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let part = dest.with_extension(format!("part.{}", std::process::id()));
+    let part = dest.with_extension(format!(
+        "part.{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
 
     info!(asset, "Downloading standalone yt-dlp binary");
     let bin_resp = client
@@ -353,6 +445,7 @@ pub async fn install_ytdlp_from_base_url(
         });
     }
 
+    #[cfg(unix)]
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
     let Some(version) = read_ytdlp_version(&part).await else {
         let _ = std::fs::remove_file(&part);
@@ -633,21 +726,32 @@ impl CookieFile {
             }
             body.push_str(&format!("{domain}\tTRUE\t/\t{secure}\t{expires}\t{name}\t{value}\n"));
         }
-        let dir = crate::ipc::default_socket_path()
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let dir = {
+            #[cfg(unix)]
+            {
+                crate::ipc::default_socket_path()
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+            }
+            #[cfg(not(unix))]
+            {
+                dirs::data_local_dir()
+                    .map(|d| d.join("linuxdm").join("tmp"))
+                    .unwrap_or_else(std::env::temp_dir)
+            }
+        };
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!(
             "cookies-{}-{}.txt",
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&path)?;
         f.write_all(body.as_bytes())?;
         Ok(Self(path))
     }
@@ -717,6 +821,10 @@ pub async fn run_ytdlp(
             }
         }
         cmd.arg("--").arg(page_url);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

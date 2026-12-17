@@ -18,7 +18,6 @@ bytes.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 dirs.workspace = true
-libc.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
@@ -26,10 +25,17 @@ sha1.workspace = true
 md-5.workspace = true
 hex.workspace = true
 httpdate.workspace = true
-zbus.workspace = true
 roxmltree = "0.20"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+zbus.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true
+windows-sys.workspace = true
 
 [dev-dependencies]
 axum = "0.7"

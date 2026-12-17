@@ -14,6 +14,7 @@ use linuxdm_core::models::{
 use rand::{RngCore, SeedableRng};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -669,8 +670,11 @@ async fn integration_unix_socket_ipc_and_permissions() {
     let mgr = DownloadManager::new(db).unwrap();
 
     let _server = IpcServer::bind_and_spawn(sock.clone(), mgr.clone(), false).unwrap();
-    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "IPC socket must have 0600 permissions (NFR-S1)");
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "IPC socket must have 0600 permissions (NFR-S1)");
+    }
 
     let ping = send_ipc_request(&sock, &serde_json::json!({ "v": PROTOCOL_VERSION, "type": "ping" }))
         .await

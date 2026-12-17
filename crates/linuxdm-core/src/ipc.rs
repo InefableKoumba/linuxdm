@@ -7,10 +7,12 @@ use crate::models::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, error, info, warn};
 
@@ -19,13 +21,45 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// IPC-01: Native Messaging / IPC messages are capped at 1 MiB.
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// IPC-03 / NFR-S1: `$XDG_RUNTIME_DIR/linuxdm/ipc.sock` (fallback `/tmp/linuxdm-<uid>/ipc.sock`).
+/// Derive a deterministic local Windows Named Pipe path from any socket/pipe path.
+/// If `path` already begins with `\\.\pipe\`, it is returned verbatim.
+pub fn windows_pipe_name_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\.\pipe\") {
+        return raw.into_owned();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+    format!(r"\\.\pipe\linuxdm-ipc-{}", &digest[..16])
+}
+
+/// IPC-03 / NFR-S1:
+/// - Unix: `$XDG_RUNTIME_DIR/linuxdm/ipc.sock` (fallback `/tmp/linuxdm-<uid>/ipc.sock`).
+/// - Windows: `\\.\pipe\linuxdm-ipc-<username>`.
 pub fn default_socket_path() -> PathBuf {
-    let base = dirs::runtime_dir().unwrap_or_else(|| {
-        let uid = unsafe { libc::geteuid() };
-        PathBuf::from(format!("/tmp/linuxdm-{uid}"))
-    });
-    base.join("linuxdm").join("ipc.sock")
+    #[cfg(unix)]
+    {
+        let base = dirs::runtime_dir().unwrap_or_else(|| {
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/tmp/linuxdm-{uid}"))
+        });
+        base.join("linuxdm").join("ipc.sock")
+    }
+    #[cfg(windows)]
+    {
+        let user: String = std::env::var("USERNAME")
+            .unwrap_or_else(|_| "user".into())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        let scope = if user.is_empty() { "user" } else { &user };
+        PathBuf::from(format!(r"\\.\pipe\linuxdm-ipc-{scope}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::env::temp_dir().join("linuxdm").join("ipc.sock")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,10 +297,12 @@ pub async fn write_framed_async<W: AsyncWriteExt + Unpin>(writer: &mut W, payloa
     Ok(())
 }
 
-// ---------- Unix Socket IPC Server (IPC-03, NFR-S1) ----------
+// ---------- Local IPC Server (Unix Domain Socket on Unix / Named Pipe on Windows) ----------
 
 pub struct IpcServer {
     socket_path: PathBuf,
+    #[cfg(windows)]
+    shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl IpcServer {
@@ -275,40 +311,96 @@ impl IpcServer {
         manager: Arc<DownloadManager>,
         has_ui: bool,
     ) -> Result<Self> {
-        if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        #[cfg(unix)]
+        {
+            if let Some(parent) = socket_path.parent() {
+                std::fs::create_dir_all(parent)?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
 
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
+            if socket_path.exists() {
+                let _ = std::fs::remove_file(&socket_path);
+            }
 
-        let listener = UnixListener::bind(&socket_path)?;
-        // NFR-S1: socket accessible only by current user (0600)
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-        info!(path = %socket_path.display(), "IPC Unix socket listening (mode 0600)");
+            let listener = UnixListener::bind(&socket_path)?;
+            // NFR-S1: socket accessible only by current user (0600)
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+            info!(path = %socket_path.display(), "IPC Unix socket listening (mode 0600)");
 
-        tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _addr)) => {
-                        let mgr = manager.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, mgr, has_ui).await {
-                                debug!(error = %e, "IPC client connection closed with error");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        error!(error = %e, "IPC socket accept failed");
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _addr)) => {
+                            let mgr = manager.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_connection(stream, mgr, has_ui).await {
+                                    debug!(error = %e, "IPC client connection closed with error");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            error!(error = %e, "IPC socket accept failed");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        Ok(Self { socket_path })
+            Ok(Self { socket_path })
+        }
+
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ServerOptions;
+
+            let pipe_name = windows_pipe_name_for_path(&socket_path);
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe_name)?;
+            info!(pipe = %pipe_name, "IPC Windows named pipe listening (local-only)");
+
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let pipe_name_loop = pipe_name.clone();
+            tokio::spawn(async move {
+                loop {
+                    let connected = tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        res = server.connect() => res,
+                    };
+                    match connected {
+                        Ok(()) => {
+                            let next = match ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create(&pipe_name_loop)
+                            {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    error!(error = %e, "Failed to create next Windows named pipe instance");
+                                    break;
+                                }
+                            };
+                            let client_pipe = std::mem::replace(&mut server, next);
+                            let mgr = manager.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_connection(client_pipe, mgr, has_ui).await {
+                                    debug!(error = %e, "IPC client connection closed with error");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            error!(error = %e, "IPC named pipe accept failed");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            });
+
+            Ok(Self {
+                socket_path: PathBuf::from(pipe_name),
+                shutdown_tx: Some(shutdown_tx),
+            })
+        }
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -318,14 +410,23 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        if self.socket_path.exists() {
-            let _ = std::fs::remove_file(&self.socket_path);
+        #[cfg(unix)]
+        {
+            if self.socket_path.exists() {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(true);
+            }
         }
     }
 }
 
-async fn handle_connection(
-    mut stream: UnixStream,
+async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut stream: S,
     manager: Arc<DownloadManager>,
     has_ui: bool,
 ) -> Result<()> {
@@ -525,14 +626,43 @@ pub async fn dispatch_ipc_bytes(
     }
 }
 
-/// Send a single raw JSON message over the Unix socket and return the raw JSON reply.
+/// Send a single raw JSON message over the local IPC channel (Unix socket / Windows named pipe)
+/// and return the raw JSON reply.
 pub async fn send_ipc_raw(socket_path: &Path, raw_json: &[u8]) -> Result<Vec<u8>> {
-    let mut stream = UnixStream::connect(socket_path).await?;
-    write_framed_async(&mut stream, raw_json).await?;
-    let reply = read_framed_async(&mut stream)
-        .await?
-        .ok_or_else(|| LinuxDmError::Ipc("Empty response from LinuxDM daemon".into()))?;
-    Ok(reply)
+    #[cfg(unix)]
+    {
+        let mut stream = UnixStream::connect(socket_path).await?;
+        write_framed_async(&mut stream, raw_json).await?;
+        let reply = read_framed_async(&mut stream)
+            .await?
+            .ok_or_else(|| LinuxDmError::Ipc("Empty response from LinuxDM daemon".into()))?;
+        Ok(reply)
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let pipe_name = windows_pipe_name_for_path(socket_path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut client = loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => break c,
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        write_framed_async(&mut client, raw_json).await?;
+        let reply = read_framed_async(&mut client)
+            .await?
+            .ok_or_else(|| LinuxDmError::Ipc("Empty response from LinuxDM daemon".into()))?;
+        Ok(reply)
+    }
 }
 
 pub async fn send_ipc_request(socket_path: &Path, request: &serde_json::Value) -> Result<IpcResponse> {

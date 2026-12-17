@@ -78,12 +78,53 @@ fn detect_kind_from_body(body: &str) -> Option<StreamKind> {
     }
 }
 
-/// Locate the `ffmpeg` binary on `PATH`.
+/// Locate the `ffmpeg` binary (`$LINUXDM_FFMPEG`, managed bin dir, app sibling, `PATH`, or common Windows paths).
 pub fn find_ffmpeg() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("ffmpeg"))
-        .find(|p| p.is_file())
+    if let Some(p) = std::env::var_os("LINUXDM_FFMPEG").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    let bin_name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    let managed = crate::extract::managed_bin_dir().join(&bin_name);
+    if managed.is_file() {
+        return Some(managed);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(sibling) = exe.parent().map(|d| d.join(&bin_name)) {
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path)
+            .map(|dir| dir.join(&bin_name))
+            .find(|p| p.is_file())
+        {
+            return Some(found);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            let winget = local.join("Microsoft").join("WinGet").join("Links").join(&bin_name);
+            if winget.is_file() {
+                return Some(winget);
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let scoop = home.join("scoop").join("shims").join(&bin_name);
+            if scoop.is_file() {
+                return Some(scoop);
+            }
+        }
+        for sys in [r"C:\ProgramData\chocolatey\bin\ffmpeg.exe", r"C:\ffmpeg\bin\ffmpeg.exe"] {
+            let p = PathBuf::from(sys);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 // =====================================================================================
@@ -1293,7 +1334,7 @@ fn chunk_path(work_dir: &Path, track: &Track, index: usize) -> PathBuf {
 }
 
 fn io_err(e: std::io::Error) -> LinuxDmError {
-    if e.raw_os_error() == Some(libc::ENOSPC) {
+    if crate::error::is_disk_full_io(&e) {
         LinuxDmError::DiskFull
     } else {
         LinuxDmError::Io(e)
@@ -1689,6 +1730,10 @@ async fn ffmpeg_merge(
             cmd.args(["-movflags", "+faststart"]);
         }
         cmd.args(["-f", format]).arg(&out);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
         let output = cmd.output().await?;
         if output.status.success() {

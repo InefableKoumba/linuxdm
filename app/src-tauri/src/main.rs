@@ -71,12 +71,7 @@ fn main() {
                                     active_count,
                                 } => {
                                     if let Some(ref th) = tray_handle {
-                                        let bps = *speed_bps;
-                                        let cnt = *active_count;
-                                        th.update(move |t| {
-                                            t.speed_bps = bps;
-                                            t.active_count = cnt;
-                                        });
+                                        th.update_status(*speed_bps, *active_count);
                                     }
                                 }
                                 EngineEvent::DownloadFinished { download } => {

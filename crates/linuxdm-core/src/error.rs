@@ -72,11 +72,29 @@ pub enum LinuxDmError {
 
 pub type Result<T> = std::result::Result<T, LinuxDmError>;
 
+/// Return true if an OS I/O error represents an out-of-disk-space condition.
+pub fn is_disk_full_io(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENOSPC)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_DISK_FULL (112) | ERROR_HANDLE_DISK_FULL (39)
+        matches!(e.raw_os_error(), Some(112) | Some(39))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 impl LinuxDmError {
     pub fn is_disk_full(&self) -> bool {
         match self {
             LinuxDmError::DiskFull | LinuxDmError::InsufficientDiskSpace { .. } => true,
-            LinuxDmError::Io(e) => e.raw_os_error() == Some(libc::ENOSPC),
+            LinuxDmError::Io(e) => is_disk_full_io(e),
             _ => false,
         }
     }

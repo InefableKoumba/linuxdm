@@ -1,7 +1,7 @@
 use crate::checksum::verify_file_checksum;
 use crate::db::Database;
-use crate::disk::{ensure_disk_space, finalize_part_file, open_and_preallocate_part_file};
-use crate::error::{LinuxDmError, Result};
+use crate::disk::{ensure_disk_space, finalize_part_file, open_and_preallocate_part_file, write_all_at};
+use crate::error::{is_disk_full_io, LinuxDmError, Result};
 use crate::filename::{resolve_filename_conflict, safe_destination_path};
 use crate::models::{
     AppSettings, Download, DownloadSecrets, DownloadStatus, ProgressSnapshot, Segment,
@@ -14,7 +14,6 @@ use futures_util::StreamExt;
 use reqwest::header::{RANGE, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -830,9 +829,9 @@ async fn stream_segment_body(
         download_limiter.acquire(to_write).await;
 
         // Positional write directly to `.part` file without seeking contention (ENG-05)
-        file.write_all_at(&chunk[..to_write], write_offset)
+        write_all_at(&file, &chunk[..to_write], write_offset)
             .map_err(|e| {
-                if e.raw_os_error() == Some(libc::ENOSPC) {
+                if is_disk_full_io(&e) {
                     LinuxDmError::DiskFull
                 } else {
                     LinuxDmError::Io(e)
@@ -928,8 +927,8 @@ async fn run_single_stream(
             ctx.queue_limiter.acquire(chunk.len()).await;
             ctx.download_limiter.acquire(chunk.len()).await;
 
-            file.write_all_at(&chunk, written).map_err(|e| {
-                if e.raw_os_error() == Some(libc::ENOSPC) {
+            write_all_at(&file, &chunk, written).map_err(|e| {
+                if is_disk_full_io(&e) {
                     LinuxDmError::DiskFull
                 } else {
                     LinuxDmError::Io(e)

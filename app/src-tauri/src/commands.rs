@@ -253,11 +253,21 @@ pub fn install_browser_hosts(
     browser_ids: Vec<String>,
     extension_ids: Vec<String>,
 ) -> CmdResult<Vec<String>> {
+    let host_name = format!("linuxdm-host{}", std::env::consts::EXE_SUFFIX);
     let host_bin = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("linuxdm-host")))
+        .and_then(|p| p.parent().map(|d| d.join(&host_name)))
         .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/linuxdm-host"));
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                PathBuf::from(&host_name)
+            }
+            #[cfg(not(windows))]
+            {
+                PathBuf::from("/usr/bin/linuxdm-host")
+            }
+        });
 
     let paths = install_user_manifests(&host_bin, &browser_ids, &extension_ids).map_err(map_err)?;
     Ok(paths
@@ -282,21 +292,71 @@ pub async fn install_ytdlp(state: State<'_, AppState>) -> CmdResult<YtdlpStatus>
 pub fn open_file(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     let dl = state.manager.get_download(id).map_err(map_err)?;
     let path = dl.destination_path();
-    Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .map_err(map_err)?;
-    Ok(())
+    open_path_in_os(&path)
 }
 
 #[tauri::command]
 pub fn open_containing_folder(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     let dl = state.manager.get_download(id).map_err(map_err)?;
-    Command::new("xdg-open")
-        .arg(&dl.save_dir)
-        .spawn()
-        .map_err(map_err)?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        let dest = dl.destination_path();
+        if dest.exists() {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{}", dest.to_string_lossy()))
+                .spawn()
+                .map_err(map_err)?;
+        } else {
+            Command::new("explorer.exe")
+                .arg(&dl.save_dir)
+                .spawn()
+                .map_err(map_err)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        open_path_in_os(std::path::Path::new(&dl.save_dir))
+    }
+}
+
+fn open_path_in_os(path: &std::path::Path) -> CmdResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!(
+                "Could not open '{}' (ShellExecute error code {})",
+                path.display(),
+                rc as isize
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(path).spawn().map_err(map_err)?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(path).spawn().map_err(map_err)?;
+        Ok(())
+    }
 }
 
 #[tauri::command]

@@ -133,6 +133,20 @@ cd extension && npm test && npm run lint
 - **AppImage:** `bash packaging/appimage/build-appimage.sh`
 - **RPM:** `packaging/rpm/linuxdm.spec`
 - **Arch AUR:** `packaging/aur/PKGBUILD`
+- **Windows (`.exe` NSIS installer & portable `.zip`):**
+  1. Install [Rust (MSVC toolchain)](https://rustup.rs/), [Node.js 20+](https://nodejs.org/) (or [Bun](https://bun.sh/)), and optionally Tauri CLI (`cargo install tauri-cli --version ^2`).
+  2. Run from PowerShell:
+     ```powershell
+     pwsh -ExecutionPolicy Bypass -File packaging/windows/build-windows.ps1
+     ```
+     Or build just the release binaries directly:
+     ```powershell
+     cd app; npm install; npm run build; cd ..
+     cd extension; npm install; npm run build; cd ..
+     cargo build --release --workspace
+     ```
+  3. On Windows, LinuxDM uses local-only Windows Named Pipes (`\\.\pipe\linuxdm-ipc-<user>`), native Tauri tray icons, Windows Registry native-messaging host registration (`HKCU\Software\...\NativeMessagingHosts`), and one-click managed `yt-dlp.exe` (`%LOCALAPPDATA%\linuxdm\bin\yt-dlp.exe`) for YouTube & 1,000+ video sites. Install `ffmpeg` (e.g. `winget install Gyan.FFmpeg`) for 1080p/4K merging and Node.js or Deno for YouTube JS challenges.
+  4. A GitHub Actions workflow is also included at `.github/workflows/build-windows.yml` to build Windows installers automatically on `windows-latest`.
 
 ---
 

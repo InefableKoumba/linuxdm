@@ -219,7 +219,7 @@ export function SettingsModal({
                 checked={draft.start_at_login}
                 onChange={(e) => setDraft({ ...draft, start_at_login: e.target.checked })}
               />
-              <span>Start LinuxDM automatically at login (XDG autostart)</span>
+              <span>Start LinuxDM automatically at login</span>
             </label>
           </div>
           <div className="field full">

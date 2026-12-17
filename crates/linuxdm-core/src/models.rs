@@ -419,7 +419,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         let base = dirs::download_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("Downloads"));
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join("Downloads"));
         let base_str = base.to_string_lossy().to_string();
 
         Self {

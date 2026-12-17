@@ -1,0 +1,58 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build UI & Extension
+        shell: pwsh
+        run: |
+          cd app
+          npm install
+          npm run build
+          cd ..\extension
+          npm install
+          npm test
+          npm run build
+
+      - name: Run Rust workspace tests
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build release binaries & Windows NSIS installer
+        shell: pwsh
+        run: |
+          cargo build --release -p linuxdm-host -p linuxdm-cli
+          cargo install tauri-cli --version "^2" --locked
+          cd app
+          cargo tauri build --bundles nsis --config ..\packaging\windows\tauri.bundle.conf.json
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: pwsh -ExecutionPolicy Bypass -File packaging/windows/build-windows.ps1 -SkipInstaller
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linuxdm-windows-x64
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/linuxdm-*-windows-x64-portable.zip

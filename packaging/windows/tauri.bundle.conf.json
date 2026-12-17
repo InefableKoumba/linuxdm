@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../../target/release/linuxdm-host.exe": "linuxdm-host.exe",
+      "../../target/release/linuxdm.exe": "linuxdm.exe"
+    }
+  }
+}

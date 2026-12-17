@@ -20,6 +20,7 @@ pub struct BrowserHostStatus {
     pub installed_system: bool,
 }
 
+#[cfg(not(windows))]
 struct BrowserSpec {
     id: &'static str,
     name: &'static str,
@@ -31,6 +32,7 @@ struct BrowserSpec {
     snap_name: Option<&'static str>,
 }
 
+#[cfg(not(windows))]
 const BROWSERS: &[BrowserSpec] = &[
     BrowserSpec {
         id: "chrome",
@@ -136,9 +138,10 @@ pub fn build_firefox_manifest(host_binary: &Path) -> serde_json::Value {
     })
 }
 
-/// Detect installed browsers, sandbox warnings (Flatpak/Snap), and native host manifest status (SET-06).
+/// Detect installed browsers, sandbox warnings (Flatpak/Snap on Linux), and native host status (SET-06).
+#[cfg(not(windows))]
 pub fn detect_browser_hosts() -> Vec<BrowserHostStatus> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let filename = format!("{HOST_NAME}.json");
 
     BROWSERS
@@ -185,12 +188,13 @@ pub fn detect_browser_hosts() -> Vec<BrowserHostStatus> {
 
 /// Install or repair per-user native messaging host manifests for the requested browser IDs
 /// (or all detected browsers if `browser_ids` is empty).
+#[cfg(not(windows))]
 pub fn install_user_manifests(
     host_binary: &Path,
     browser_ids: &[String],
     extension_ids: &[String],
 ) -> Result<Vec<PathBuf>> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+    let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let filename = format!("{HOST_NAME}.json");
     let mut written = Vec::new();
 
@@ -222,9 +226,10 @@ pub fn install_user_manifests(
 }
 
 /// Manage XDG autostart desktop entry at `~/.config/autostart/linuxdm.desktop` (SET-03).
+#[cfg(not(windows))]
 pub fn set_autostart(enabled: bool, exec_path: &Path) -> Result<PathBuf> {
     let config_dir = dirs::config_dir()
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join(".config"));
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(".config"));
     let autostart_dir = config_dir.join("autostart");
     let desktop_path = autostart_dir.join("linuxdm.desktop");
 
@@ -249,3 +254,213 @@ pub fn set_autostart(enabled: bool, exec_path: &Path) -> Result<PathBuf> {
 
     Ok(desktop_path)
 }
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    struct WinBrowserSpec {
+        id: &'static str,
+        name: &'static str,
+        family: &'static str,
+        reg_subkey: &'static str,
+        vendor_key: &'static str,
+        local_data_rel: Option<&'static str>,
+        roaming_data_rel: Option<&'static str>,
+    }
+
+    const WIN_BROWSERS: &[WinBrowserSpec] = &[
+        WinBrowserSpec {
+            id: "chrome",
+            name: "Google Chrome",
+            family: "chromium",
+            reg_subkey: r"Software\Google\Chrome\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\Google\Chrome",
+            local_data_rel: Some(r"Google\Chrome\User Data"),
+            roaming_data_rel: None,
+        },
+        WinBrowserSpec {
+            id: "chromium",
+            name: "Chromium",
+            family: "chromium",
+            reg_subkey: r"Software\Chromium\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\Chromium",
+            local_data_rel: Some(r"Chromium\User Data"),
+            roaming_data_rel: None,
+        },
+        WinBrowserSpec {
+            id: "brave",
+            name: "Brave",
+            family: "chromium",
+            reg_subkey: r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\BraveSoftware\Brave-Browser",
+            local_data_rel: Some(r"BraveSoftware\Brave-Browser\User Data"),
+            roaming_data_rel: None,
+        },
+        WinBrowserSpec {
+            id: "edge",
+            name: "Microsoft Edge",
+            family: "chromium",
+            reg_subkey: r"Software\Microsoft\Edge\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\Microsoft\Edge",
+            local_data_rel: Some(r"Microsoft\Edge\User Data"),
+            roaming_data_rel: None,
+        },
+        WinBrowserSpec {
+            id: "vivaldi",
+            name: "Vivaldi",
+            family: "chromium",
+            reg_subkey: r"Software\Vivaldi\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\Vivaldi",
+            local_data_rel: Some(r"Vivaldi\User Data"),
+            roaming_data_rel: None,
+        },
+        WinBrowserSpec {
+            id: "opera",
+            name: "Opera",
+            family: "chromium",
+            reg_subkey: r"Software\Opera Software\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\Opera Software",
+            local_data_rel: None,
+            roaming_data_rel: Some(r"Opera Software\Opera Stable"),
+        },
+        WinBrowserSpec {
+            id: "firefox",
+            name: "Mozilla Firefox",
+            family: "firefox",
+            reg_subkey: r"Software\Mozilla\NativeMessagingHosts\com.linuxdm.host",
+            vendor_key: r"Software\Mozilla\Mozilla Firefox",
+            local_data_rel: None,
+            roaming_data_rel: Some(r"Mozilla\Firefox"),
+        },
+    ];
+
+    fn manifest_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("linuxdm")
+            .join("native-messaging")
+    }
+
+    fn reg_manifest_exists(hive: winreg::HKEY, subkey: &str) -> bool {
+        let root = RegKey::predef(hive);
+        let Ok(key) = root.open_subkey(subkey) else {
+            return false;
+        };
+        let Ok(path_str) = key.get_value::<String, _>("") else {
+            return false;
+        };
+        !path_str.trim().is_empty() && Path::new(path_str.trim()).is_file()
+    }
+
+    fn browser_detected(b: &WinBrowserSpec) -> bool {
+        if let Some(rel) = b.local_data_rel {
+            if dirs::data_local_dir().is_some_and(|d| d.join(rel).exists()) {
+                return true;
+            }
+        }
+        if let Some(rel) = b.roaming_data_rel {
+            if dirs::data_dir().is_some_and(|d| d.join(rel).exists()) {
+                return true;
+            }
+        }
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(b.vendor_key).is_ok()
+            || RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(b.vendor_key).is_ok()
+    }
+
+    pub fn detect_browser_hosts() -> Vec<BrowserHostStatus> {
+        let dir = manifest_dir();
+        WIN_BROWSERS
+            .iter()
+            .map(|b| {
+                let manifest_file = if b.family == "firefox" {
+                    dir.join(format!("{HOST_NAME}.firefox.json"))
+                } else {
+                    dir.join(format!("{HOST_NAME}.chromium.json"))
+                };
+                BrowserHostStatus {
+                    id: b.id.to_string(),
+                    name: b.name.to_string(),
+                    family: b.family.to_string(),
+                    detected: browser_detected(b),
+                    sandboxed_warning: None,
+                    user_manifest_path: manifest_file.to_string_lossy().to_string(),
+                    system_manifest_path: format!(r"HKLM\{}", b.reg_subkey),
+                    installed_user: reg_manifest_exists(HKEY_CURRENT_USER, b.reg_subkey),
+                    installed_system: reg_manifest_exists(HKEY_LOCAL_MACHINE, b.reg_subkey),
+                }
+            })
+            .collect()
+    }
+
+    pub fn install_user_manifests(
+        host_binary: &Path,
+        browser_ids: &[String],
+        extension_ids: &[String],
+    ) -> Result<Vec<PathBuf>> {
+        let dir = manifest_dir();
+        fs::create_dir_all(&dir)?;
+
+        let chromium_path = dir.join(format!("{HOST_NAME}.chromium.json"));
+        let firefox_path = dir.join(format!("{HOST_NAME}.firefox.json"));
+        let mut wrote_chromium = false;
+        let mut wrote_firefox = false;
+        let mut written = Vec::new();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+        for b in WIN_BROWSERS {
+            let should_install = if browser_ids.is_empty() {
+                browser_detected(b) || b.id == "chrome" || b.id == "edge"
+            } else {
+                browser_ids.iter().any(|id| id.eq_ignore_ascii_case(b.id))
+            };
+            if !should_install {
+                continue;
+            }
+
+            let target_manifest = if b.family == "firefox" {
+                if !wrote_firefox {
+                    let content = serde_json::to_string_pretty(&build_firefox_manifest(host_binary))?;
+                    fs::write(&firefox_path, format!("{content}\n"))?;
+                    wrote_firefox = true;
+                }
+                &firefox_path
+            } else {
+                if !wrote_chromium {
+                    let content = serde_json::to_string_pretty(&build_chromium_manifest(
+                        host_binary,
+                        extension_ids,
+                    ))?;
+                    fs::write(&chromium_path, format!("{content}\n"))?;
+                    wrote_chromium = true;
+                }
+                &chromium_path
+            };
+
+            let (key, _) = hkcu.create_subkey(b.reg_subkey)?;
+            key.set_value("", &target_manifest.to_string_lossy().as_ref())?;
+            written.push(target_manifest.clone());
+        }
+
+        Ok(written)
+    }
+
+    pub fn set_autostart(enabled: bool, exec_path: &Path) -> Result<PathBuf> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let run_subkey = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let (key, _) = hkcu.create_subkey(run_subkey)?;
+            let cmd = format!("\"{}\" --background", exec_path.to_string_lossy());
+            key.set_value("LinuxDM", &cmd)?;
+        } else if let Ok(key) = hkcu.open_subkey_with_flags(run_subkey, winreg::enums::KEY_SET_VALUE)
+        {
+            let _ = key.delete_value("LinuxDM");
+        }
+        Ok(PathBuf::from(format!(r"HKCU\{run_subkey}\LinuxDM")))
+    }
+}
+
+#[cfg(windows)]
+pub use win::{detect_browser_hosts, install_user_manifests, set_autostart};
