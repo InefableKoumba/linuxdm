@@ -344,42 +344,17 @@ function ensureButton(): void {
   const svg = document.createElementNS(svgNs, "svg");
   svg.setAttribute("width", "18");
   svg.setAttribute("height", "18");
-  svg.setAttribute("viewBox", "0 0 28 28");
+  svg.setAttribute("viewBox", "0 0 32 32");
   svg.setAttribute("fill", "none");
   const bg = document.createElementNS(svgNs, "rect");
-  bg.setAttribute("width", "28");
-  bg.setAttribute("height", "28");
-  bg.setAttribute("rx", "4");
+  bg.setAttribute("width", "32");
+  bg.setAttribute("height", "32");
+  bg.setAttribute("rx", "4.5");
   bg.setAttribute("fill", "#C8281E");
-  svg.append(bg);
-  for (const [x, opacity] of [
-    ["6", "0.92"],
-    ["11.75", "0.72"],
-    ["17.5", "0.92"],
-  ]) {
-    const seg = document.createElementNS(svgNs, "rect");
-    seg.setAttribute("x", x);
-    seg.setAttribute("y", "5.5");
-    seg.setAttribute("width", "4.5");
-    seg.setAttribute("height", "2.2");
-    seg.setAttribute("rx", "0.75");
-    seg.setAttribute("fill", "#FFFFFF");
-    seg.setAttribute("opacity", opacity);
-    svg.append(seg);
-  }
   const arrow = document.createElementNS(svgNs, "path");
-  arrow.setAttribute("d", "M14 9.75V18.25M14 18.25L9.75 14M14 18.25L18.25 14");
-  arrow.setAttribute("stroke", "#FFFFFF");
-  arrow.setAttribute("stroke-width", "2.3");
-  arrow.setAttribute("stroke-linecap", "square");
-  const base = document.createElementNS(svgNs, "rect");
-  base.setAttribute("x", "6");
-  base.setAttribute("y", "21");
-  base.setAttribute("width", "16");
-  base.setAttribute("height", "2.2");
-  base.setAttribute("rx", "0.75");
-  base.setAttribute("fill", "#FFFFFF");
-  svg.append(arrow, base);
+  arrow.setAttribute("d", "M4 12h8v12l-8-8zM14 4h4v22l-2 2-2-2zM20 12h8v4l-8 8z");
+  arrow.setAttribute("fill", "#FFFFFF");
+  svg.append(bg, arrow);
   mark.append(svg);
 
   const label = document.createElement("span");

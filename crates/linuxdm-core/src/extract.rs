@@ -18,7 +18,7 @@ use crate::models::{
 use crate::probe::{build_http_client, probe_url};
 use crate::stream::{
     detect_stream_kind, find_ffmpeg, is_hls_master, parse_hls_media, pick_variant, probe_stream,
-    Chunk, Track,
+    Chunk, Track, TrackSource,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -1088,14 +1088,42 @@ fn proxy_fingerprint(proxy: &ProxyConfig) -> String {
     }
 }
 
-fn cookies_fingerprint(secrets: Option<&DownloadSecrets>) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    if let Some(c) = secrets
+/// Cookies that identify the signed-in YouTube account. YouTube rotates others (`SIDCC`,
+/// `__Secure-*PSIDTS`, ...) every few minutes or requests, so they must not affect caching.
+const YOUTUBE_ACCOUNT_COOKIES: [&str; 10] = [
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "LOGIN_INFO",
+];
+
+/// Identify the browser session a page was extracted with, so accounts never share results.
+/// YouTube uses only its account cookies; other sites use the whole cookie header.
+fn cookies_fingerprint(page_url: &str, secrets: Option<&DownloadSecrets>) -> [u8; 32] {
+    let cookies = secrets
         .and_then(|s| s.cookies.as_deref())
         .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        hasher.update(c.as_bytes());
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    if is_youtube_url(page_url) {
+        let mut account: Vec<&str> = cookies
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(name, _)| YOUTUBE_ACCOUNT_COOKIES.contains(&name))
+            })
+            .collect();
+        account.sort_unstable();
+        hasher.update(account.join(";").as_bytes());
+    } else {
+        hasher.update(cookies.as_bytes());
     }
     hasher.finalize().into()
 }
@@ -1161,7 +1189,7 @@ impl ExtractionCache {
             bin,
             url: canonical_page_url(page_url),
             proxy_key: proxy_fingerprint(&settings.proxy),
-            cookies_hash: cookies_fingerprint(secrets),
+            cookies_hash: cookies_fingerprint(page_url, secrets),
         }
     }
 
@@ -2137,7 +2165,8 @@ async fn format_track(client: &Client, f: &YtFormat, name: &'static str) -> Resu
             }
         }
     };
-    Ok(Track { name, chunks, headers })
+    let source = Some(TrackSource::new(&f.format_id, f.language.as_deref(), &chunks));
+    Ok(Track { name, chunks, headers, source })
 }
 
 fn resolve_format_for_track<'a>(
@@ -2216,7 +2245,8 @@ fn resolve_format_for_track<'a>(
 }
 
 /// Re-extract the page (or reuse a fresh cached extraction) and build the chunk lists of the
-/// selected formats. Fills in the best quality when the spec has none yet.
+/// selected formats. Fills in the best quality when the spec has none yet, and records the
+/// formats actually used so a later resume asks for the same ones.
 pub async fn resolve_page_tracks(
     client: &Client,
     settings: &AppSettings,
@@ -2254,18 +2284,21 @@ pub async fn resolve_page_tracks_cached(
         spec.audio_id = best.audio_id;
         spec.label = Some(best.label);
     }
-    let label = spec.label.as_deref();
+    let label = spec.label.clone();
+    let label = label.as_deref();
     let mut tracks = Vec::new();
     let mut video_has_audio = false;
     if let Some(id) = spec.video_id.clone() {
         let vf = resolve_format_for_track(&formats, &id, true, false, label, info.duration, ffmpeg)?;
         video_has_audio = vf.has_audio();
+        spec.video_id = Some(vf.format_id.clone());
         tracks.push(format_track(client, vf, "video").await?);
     }
     if let Some(id) = spec.audio_id.clone() {
         if !video_has_audio {
             let af =
                 resolve_format_for_track(&formats, &id, false, true, label, info.duration, ffmpeg)?;
+            spec.audio_id = Some(af.format_id.clone());
             tracks.push(format_track(client, af, "audio").await?);
         }
     }
@@ -2345,6 +2378,25 @@ mod tests {
         assert!(parse_semver_dir("v22.16.0") > parse_semver_dir("v20.9.1"));
         assert!(parse_semver_dir("v22.16.0") > parse_semver_dir("v18.20.4"));
         assert!(parse_semver_dir("v22.16.0") > parse_semver_dir("v22.4.9"));
+    }
+
+    #[test]
+    fn youtube_cookie_fingerprint_ignores_rotating_cookies_only() {
+        let fp = |url: &str, cookies: &str| {
+            let secrets = DownloadSecrets { cookies: Some(cookies.into()), ..Default::default() };
+            cookies_fingerprint(url, Some(&secrets))
+        };
+        let yt = "https://www.youtube.com/watch?v=YE7VzlLtp-4";
+        let base = fp(yt, "SID=alice; SIDCC=1; __Secure-1PSIDTS=a; LOGIN_INFO=x");
+        // Rotated values and a different cookie order are still the same session.
+        assert_eq!(base, fp(yt, "LOGIN_INFO=x; __Secure-1PSIDTS=b; SIDCC=2; SID=alice; YSC=n"));
+        // Another account, and being signed out, are not.
+        assert_ne!(base, fp(yt, "SID=bob; SIDCC=1; __Secure-1PSIDTS=a; LOGIN_INFO=x"));
+        assert_ne!(base, fp(yt, "SIDCC=1"));
+        assert_eq!(fp(yt, "SIDCC=1"), cookies_fingerprint(yt, None));
+        // Other sites: any cookie may matter.
+        let other = "https://video.example/watch";
+        assert_ne!(fp(other, "SID=alice; SIDCC=1"), fp(other, "SID=alice; SIDCC=2"));
     }
 
     #[test]

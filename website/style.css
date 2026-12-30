@@ -1,0 +1,175 @@
+/* Colours and type follow DESIGN.md, so the site matches the app. */
+@font-face {
+  font-family: "Public Sans";
+  src: url("fonts/public-sans-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --signal: #c8281e;
+  --signal-hover: #ae2017;
+  --link: #1b5299;
+  --canvas: #ffffff;
+  --well: #f1f4f8;
+  --text: #141923;
+  --text-2: #434e5e;
+  --muted: #556275;
+  --border: #d5dce6;
+  --rule: #19202b;
+  --selected: #19202b;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --signal: #d13329;
+    --signal-hover: #e04137;
+    --link: #6ba6ff;
+    --canvas: #11161e;
+    --well: #1a212c;
+    --text: #eff3f8;
+    --text-2: #bcc7d6;
+    --muted: #96a5b8;
+    --border: #273142;
+    --rule: #42536e;
+    --selected: #2a3649;
+  }
+}
+
+* { box-sizing: border-box; margin: 0; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  max-width: 1040px;
+  margin-inline: auto;
+  padding-inline: clamp(20px, 5vw, 40px);
+  background: var(--canvas);
+  color: var(--text);
+  font: 400 1.0625rem/1.6 "Public Sans", system-ui, "Noto Sans", sans-serif;
+}
+a { color: var(--link); text-underline-offset: 0.2em; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; border-radius: 2px; }
+
+.top, footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 24px;
+}
+.top { padding-block: 24px; }
+.top a:not(.brand) { color: inherit; font-weight: 600; }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: inherit;
+  font-weight: 700;
+  font-size: 1.125rem;
+  letter-spacing: -0.015em;
+  text-decoration: none;
+}
+
+.intro { padding-block: clamp(48px, 10vw, 104px) clamp(40px, 7vw, 72px); }
+h1 {
+  max-width: 13em;
+  font-size: clamp(2.25rem, 1.2rem + 4.4vw, 4rem);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+.intro p { max-width: 35em; margin-top: 24px; color: var(--text-2); font-size: 1.1875rem; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 28px; margin-top: 32px; }
+.actions a { font-weight: 600; }
+.button {
+  padding: 12px 20px;
+  border-radius: 4px;
+  background: var(--signal);
+  color: #fff;
+  text-decoration: none;
+}
+.button:hover { background: var(--signal-hover); }
+
+.shot { overflow: hidden; }
+.shot picture {
+  display: block;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+/* On phones, keep the text legible and crop the right side instead of shrinking it. */
+.shot img { display: block; width: max(100%, 640px); max-width: none; height: auto; }
+figcaption { margin-top: 12px; color: var(--muted); font-size: 0.875rem; }
+
+.install { padding-top: clamp(72px, 12vw, 128px); }
+.install-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 20px 32px; }
+h2 { font-size: 2rem; font-weight: 700; line-height: 1.15; letter-spacing: -0.025em; }
+.note { margin-top: 16px; color: var(--text-2); }
+
+.distros { display: flex; flex-wrap: wrap; gap: 4px; padding: 0; border: 0; min-width: 0; }
+.distros legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.distros label { position: relative; cursor: pointer; }
+.distros input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.distros span {
+  display: block;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.distros label:hover span { background: var(--well); }
+.distros input:checked + span { border-color: var(--selected); background: var(--selected); color: #fff; }
+.distros input:focus-visible + span { outline: 2px solid var(--link); outline-offset: 2px; }
+
+/* Show only the chosen distribution's commands. */
+.install:has([value="debian"]:checked) .steps :is(.fedora, .arch),
+.install:has([value="fedora"]:checked) .steps :is(.debian, .arch):not(.fedora),
+.install:has([value="arch"]:checked) .steps :is(.debian, .fedora):not(.arch) { display: none; }
+
+.steps { margin-top: 32px; padding: 0; list-style: none; counter-reset: step; border-top: 2px solid var(--rule); }
+.steps > li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 9fr);
+  gap: 16px 40px;
+  padding-block: 28px;
+  border-bottom: 1px solid var(--border);
+}
+h3 { position: relative; padding-left: 1.75em; font-size: 1.0625rem; font-weight: 700; line-height: 1.6; }
+h3::before { content: counter(step); position: absolute; left: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+h3 span { display: block; color: var(--muted); font-size: 0.875rem; font-weight: 400; }
+.steps p { max-width: 38em; color: var(--text-2); }
+.steps li > div > * + * { margin-top: 14px; }
+.steps strong { color: var(--text); font-weight: 600; }
+
+code { font: 500 0.875em/1.7 "JetBrains Mono", ui-monospace, monospace; font-variant-ligatures: none; }
+p code { color: var(--text); overflow-wrap: anywhere; }
+pre { display: flex; align-items: start; gap: 12px; padding: 12px 12px 12px 16px; border-radius: 4px; background: var(--well); }
+pre code { flex: 1; min-width: 0; padding-block: 3px; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre button {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--canvas);
+  color: var(--text-2);
+  font: 600 0.8125rem/1.4 "Public Sans", system-ui, sans-serif;
+  cursor: pointer;
+}
+pre button:hover { color: var(--text); border-color: var(--muted); }
+
+footer { margin-top: clamp(64px, 10vw, 104px); padding-block: 28px; color: var(--muted); font-size: 0.9375rem; }
+
+@media (max-width: 720px) {
+  .steps > li { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}

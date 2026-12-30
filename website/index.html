@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LinuxDM: a download manager for Linux</title>
+    <meta name="description" content="LinuxDM downloads each file over several connections, resumes after interruptions and takes over downloads from your browser. Open source, no telemetry." />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="img/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="img/apple-touch-icon.png" />
+    <link rel="preload" href="fonts/public-sans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="./"><img src="img/icon.svg" width="28" height="28" alt="" />LinuxDM</a>
+      <a href="https://github.com/InefableKoumba/linuxdm">GitHub</a>
+    </header>
+
+    <main>
+      <section class="intro">
+        <h1>A fast download manager for&nbsp;Linux</h1>
+        <p>
+          LinuxDM downloads each file over several connections at once, picks up where it left off
+          after an interruption, and takes over downloads from your browser. No telemetry.
+        </p>
+        <div class="actions">
+          <a class="button" href="https://github.com/InefableKoumba/linuxdm">View on GitHub</a>
+          <a href="#install">How to install</a>
+        </div>
+      </section>
+
+      <figure class="shot">
+        <picture>
+          <source srcset="img/app-dark.webp" media="(prefers-color-scheme: dark)" />
+          <img src="img/app-light.webp" width="2320" height="1480" alt="The LinuxDM window: a list of downloads with speed and progress, and below it the eight connections fetching the selected file." />
+        </picture>
+        <figcaption>The main window, shown with sample downloads.</figcaption>
+      </figure>
+
+      <section class="install" id="install">
+        <div class="install-head">
+          <h2>Install</h2>
+          <fieldset class="distros">
+            <legend>Your distribution</legend>
+            <label><input type="radio" name="distro" value="debian" checked /><span>Debian, Ubuntu</span></label>
+            <label><input type="radio" name="distro" value="fedora" /><span>Fedora</span></label>
+            <label><input type="radio" name="distro" value="arch" /><span>Arch</span></label>
+          </fieldset>
+        </div>
+        <p class="note">There are no ready-made packages yet, so you build LinuxDM from source.</p>
+
+        <ol class="steps">
+          <li>
+            <h3>Get the build tools</h3>
+            <div>
+              <p>Install <a href="https://rustup.rs">Rust</a> and <a href="https://nodejs.org/en/download">Node.js 20 or newer</a>, then the system libraries:</p>
+              <pre class="debian"><code>sudo apt install git build-essential libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev librsvg2-dev libssl-dev</code></pre>
+              <pre class="fedora"><code>sudo dnf install git gcc webkit2gtk4.1-devel gtk3-devel dbus-devel librsvg2-devel openssl-devel</code></pre>
+              <pre class="arch"><code>sudo pacman -S --needed git base-devel webkit2gtk-4.1 gtk3 dbus librsvg openssl</code></pre>
+            </div>
+          </li>
+          <li>
+            <h3>Build LinuxDM</h3>
+            <div>
+              <p class="debian">This makes a package and installs it. The first build takes several minutes.</p>
+              <pre class="debian"><code>git clone https://github.com/InefableKoumba/linuxdm.git
+cd linuxdm
+bash packaging/deb/build-deb.sh
+sudo apt install ./target/linuxdm_*.deb</code></pre>
+              <p class="debian">Then open LinuxDM from your applications menu.</p>
+              <p class="fedora arch">The first build takes several minutes. The last two commands connect your browser and start the app.</p>
+              <pre class="fedora arch"><code>git clone https://github.com/InefableKoumba/linuxdm.git
+cd linuxdm
+(cd app &amp;&amp; npm ci &amp;&amp; npm run build)
+cargo build --release --workspace
+./target/release/linuxdm install-host
+./target/release/linuxdm-app</code></pre>
+            </div>
+          </li>
+          <li>
+            <h3>Add the browser extension</h3>
+            <div>
+              <p>For Chrome, Chromium, Brave, Edge, Vivaldi and Opera. From the <code>linuxdm</code> folder:</p>
+              <pre><code>(cd extension &amp;&amp; npm install &amp;&amp; npm run build)</code></pre>
+              <p>
+                Open <code>chrome://extensions</code>, turn on <strong>Developer mode</strong>, choose
+                <strong>Load unpacked</strong> and select <code>extension/dist</code>. Keep that folder,
+                because the browser loads the extension from it.
+              </p>
+              <p>
+                If the extension can’t find LinuxDM, open the app’s settings, go to
+                <strong>Browser Integration</strong> and choose <strong>Install / Repair All</strong>.
+              </p>
+            </div>
+          </li>
+          <li>
+            <h3>Add video support <span>Optional</span></h3>
+            <div>
+              <p>FFmpeg joins separate video and audio. yt-dlp finds videos on sites such as YouTube.</p>
+              <pre class="debian"><code>sudo apt install ffmpeg
+linuxdm install-ytdlp</code></pre>
+              <pre class="fedora"><code>sudo dnf install ffmpeg-free
+./target/release/linuxdm install-ytdlp</code></pre>
+              <pre class="arch"><code>sudo pacman -S --needed ffmpeg
+./target/release/linuxdm install-ytdlp</code></pre>
+            </div>
+          </li>
+        </ol>
+        <p class="note">On Windows, follow the <a href="https://github.com/InefableKoumba/linuxdm#packaging">Windows steps in the README</a>.</p>
+      </section>
+    </main>
+
+    <footer>
+      <span>LinuxDM is open source under MIT or Apache 2.0.</span>
+      <a href="https://github.com/InefableKoumba/linuxdm/issues">Report a problem</a>
+    </footer>
+
+    <script src="copy.js" defer></script>
+  </body>
+</html>

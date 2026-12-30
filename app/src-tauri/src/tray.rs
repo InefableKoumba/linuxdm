@@ -43,7 +43,21 @@ fn tooltip_summary(speed_bps: u64, active_count: usize) -> String {
 mod imp {
     use super::*;
     use ksni::menu::StandardItem;
-    use ksni::{MenuItem, ToolTip, Tray, TrayService};
+    use ksni::{Icon, MenuItem, ToolTip, Tray, TrayService};
+    use tauri::image::Image;
+
+    const TRAY_IDLE: Image<'_> = tauri::include_image!("icons/tray.png");
+    const TRAY_ACTIVE: Image<'_> = tauri::include_image!("icons/tray-active.png");
+
+    /// Convert RGBA to the ARGB32 (big-endian) pixels StatusNotifierItem expects.
+    fn to_tray_icon(image: &Image<'_>) -> Icon {
+        let data = image
+            .rgba()
+            .chunks_exact(4)
+            .flat_map(|p| [p[3], p[0], p[1], p[2]])
+            .collect();
+        Icon { width: image.width() as i32, height: image.height() as i32, data }
+    }
 
     pub struct LinuxDmTray {
         pub app: AppHandle,
@@ -57,12 +71,11 @@ mod imp {
             "org.linuxdm.app".into()
         }
 
-        fn icon_name(&self) -> String {
-            if self.active_count > 0 {
-                "folder-download".into()
-            } else {
-                "emblem-downloads".into()
-            }
+        /// Sent as pixels rather than a theme icon name, so the tray shows LinuxDM's own mark
+        /// even when the app isn't installed system-wide.
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            let image = if self.active_count > 0 { &TRAY_ACTIVE } else { &TRAY_IDLE };
+            vec![to_tray_icon(image)]
         }
 
         fn title(&self) -> String {
@@ -84,8 +97,8 @@ mod imp {
                 "Idle — ready to capture downloads".into()
             };
             ToolTip {
-                icon_name: self.icon_name(),
-                icon_pixmap: vec![],
+                icon_name: String::new(),
+                icon_pixmap: self.icon_pixmap(),
                 title: "LinuxDM".into(),
                 description,
             }

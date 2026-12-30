@@ -290,6 +290,169 @@ async fn extraction_cache_coalesces_concurrent_requests_and_applies_youtube_skip
     std::env::remove_var("LINUXDM_YTDLP");
 }
 
+/// Fake yt-dlp that logs each run and prints whatever `formats.json` currently holds.
+fn write_fake_ytdlp(dir: &Path) -> PathBuf {
+    let script = dir.join("yt-dlp");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho RUN >> '{0}/runs.log'\ncat '{0}/formats.json'\n", dir.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn ytdlp_runs(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("runs.log")).map_or(0, |s| s.lines().count())
+}
+
+async fn wait_for_status(mgr: &Arc<DownloadManager>, id: i64, wanted: DownloadStatus) -> linuxdm_core::models::Download {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let d = mgr.get_download(id).unwrap();
+        if d.status == wanted {
+            return d;
+        }
+        assert!(Instant::now() < deadline, "timed out in {:?}: {:?}", d.status, d.error);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const RESUME_CHUNK: usize = 256 * 1024;
+const RESUME_CHUNKS: usize = 4;
+
+/// Serves `/a` as all `A` bytes and `/b` as all `B`; `/a` fails past its half while blocked.
+#[derive(Clone)]
+struct ResumeCdn {
+    block_a: Arc<std::sync::atomic::AtomicBool>,
+    a_chunks_served: Arc<AtomicUsize>,
+}
+
+async fn serve_resume(State(st): State<ResumeCdn>, AxPath(name): AxPath<String>, headers: HeaderMap) -> Response<Body> {
+    let (start, end) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+        .expect("range request");
+    if name == "a" {
+        if st.block_a.load(Ordering::Relaxed) && start >= RESUME_CHUNK * RESUME_CHUNKS / 2 {
+            return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap();
+        }
+        st.a_chunks_served.fetch_add(1, Ordering::Relaxed);
+    }
+    let fill = if name == "a" { b'A' } else { b'B' };
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", RESUME_CHUNK * RESUME_CHUNKS))
+        .body(Body::from(vec![fill; end - start + 1]))
+        .unwrap()
+}
+
+/// Fail a download halfway through format 399, resume it with `resumed_format` on offer, and
+/// return the final bytes, the saved video id and how many chunks of `/a` were served.
+async fn resume_with_format(resumed_format: &str, resumed_path: &str) -> (Vec<u8>, Option<String>, usize) {
+    let cdn = ResumeCdn {
+        block_a: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        a_chunks_served: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new().route("/:name", any(serve_resume)).with_state(cdn.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tools = tempfile::tempdir().unwrap();
+    let offer = |id: &str, path: &str| {
+        let json = serde_json::json!({
+            "title": "T", "duration": 10.0, "webpage_url": "https://video.example/w",
+            "formats": [{
+                "format_id": id, "url": format!("http://{addr}/{path}"), "protocol": "https",
+                "vcodec": "av01", "acodec": "mp4a", "height": 1080, "width": 1920, "fps": 60, "tbr": 4000,
+                "filesize": RESUME_CHUNK * RESUME_CHUNKS,
+                "downloader_options": {"http_chunk_size": RESUME_CHUNK}
+            }]
+        });
+        std::fs::write(tools.path().join("formats.json"), json.to_string()).unwrap();
+    };
+    std::env::set_var("LINUXDM_YTDLP", write_fake_ytdlp(tools.path()));
+    offer("399", "a");
+
+    let out = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new(Database::open(&out.path().join("db.sqlite")).unwrap()).unwrap();
+    let dl = mgr
+        .add_download(AddDownloadRequest {
+            url: "https://video.example/w".into(),
+            file_name: Some("v".into()),
+            save_dir: Some(out.path().to_string_lossy().to_string()),
+            connections: Some(1),
+            stream: Some(StreamSpec {
+                kind: StreamKind::Page,
+                // Not offered by yt-dlp: resolved through the quality label.
+                video_id: Some("335".into()),
+                audio_id: None,
+                label: Some("1080p60".into()),
+            }),
+            start_now: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let failed = wait_for_status(&mgr, dl.id, DownloadStatus::Error).await;
+    assert_eq!(failed.stream.unwrap().video_id.as_deref(), Some("399"), "format in use is saved");
+    assert_eq!(cdn.a_chunks_served.load(Ordering::Relaxed), 2, "half was downloaded");
+
+    cdn.block_a.store(false, Ordering::Relaxed);
+    offer(resumed_format, resumed_path);
+    mgr.resume_download(dl.id).unwrap();
+    let done = wait_for_status(&mgr, dl.id, DownloadStatus::Finished).await;
+    std::env::remove_var("LINUXDM_YTDLP");
+    let bytes = std::fs::read(done.destination_path()).unwrap();
+    (bytes, done.stream.unwrap().video_id, cdn.a_chunks_served.load(Ordering::Relaxed))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_never_mixes_chunks_of_different_formats() {
+    let _env_guard = ENV_LOCK.lock().await;
+
+    // The format is gone: its chunks are dropped and the replacement is downloaded in full.
+    let (bytes, video_id, _) = resume_with_format("400", "b").await;
+    assert_eq!(bytes.len(), RESUME_CHUNK * RESUME_CHUNKS);
+    assert!(bytes.iter().all(|b| *b == b'B'), "file mixes two formats");
+    assert_eq!(video_id.as_deref(), Some("400"));
+
+    // The format is still there: finished chunks are kept, only the missing half is fetched.
+    let (bytes, video_id, a_chunks) = resume_with_format("399", "a").await;
+    assert_eq!(bytes.len(), RESUME_CHUNK * RESUME_CHUNKS);
+    assert!(bytes.iter().all(|b| *b == b'A'));
+    assert_eq!(video_id.as_deref(), Some("399"));
+    assert_eq!(a_chunks, RESUME_CHUNKS, "finished chunks must not be downloaded again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn youtube_cache_survives_rotated_cookies_but_not_account_changes() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let tools = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tools.path().join("formats.json"),
+        r#"{"title":"T","duration":10,"formats":[{"format_id":"18","url":"https://cdn.example/18","protocol":"https","vcodec":"avc1","acodec":"mp4a","height":360,"filesize":1000}]}"#,
+    )
+    .unwrap();
+    std::env::set_var("LINUXDM_YTDLP", write_fake_ytdlp(tools.path()));
+    let out = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new(Database::open(&out.path().join("db.sqlite")).unwrap()).unwrap();
+    for (cookies, runs, why) in [
+        ("SID=alice; SIDCC=1; __Secure-1PSIDTS=a", 1, "first lookup"),
+        ("SID=alice; SIDCC=2; __Secure-1PSIDTS=b", 1, "rotated cookies reuse the result"),
+        ("SID=bob; SIDCC=2; __Secure-1PSIDTS=b", 2, "another account gets its own lookup"),
+    ] {
+        mgr.probe_stream("https://www.youtube.com/watch?v=YE7VzlLtp-4", None, Some(cookies), None, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(ytdlp_runs(tools.path()), runs, "{why}");
+    }
+    std::env::remove_var("LINUXDM_YTDLP");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_url_short_circuits_html_without_second_get() {
     let get_hits = Arc::new(AtomicUsize::new(0));

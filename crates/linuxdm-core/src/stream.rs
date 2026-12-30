@@ -200,6 +200,32 @@ pub struct Track {
     pub chunks: Vec<Chunk>,
     /// Extra request headers for this track's chunks (from yt-dlp's `http_headers`).
     pub headers: HashMap<String, String>,
+    /// Which yt-dlp format the chunks belong to. `None` for HLS/DASH manifests.
+    pub source: Option<TrackSource>,
+}
+
+/// Identity of the media behind a page track. The format can change between extractions, and
+/// chunks of different formats must never be joined into one file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackSource {
+    pub format_id: String,
+    /// Format id, language and chunk layout; equal fingerprints mean interchangeable chunks.
+    pub fingerprint: String,
+}
+
+impl TrackSource {
+    pub fn new(format_id: &str, language: Option<&str>, chunks: &[Chunk]) -> Self {
+        let chunk_len = chunks.first().and_then(|c| c.range).map_or(0, |(_, len)| len);
+        let total = chunks.last().and_then(|c| c.range).map_or(0, |(off, len)| off + len);
+        Self {
+            format_id: format_id.to_string(),
+            fingerprint: format!(
+                "{format_id}\n{}\n{}\n{chunk_len}\n{total}\n",
+                language.unwrap_or(""),
+                chunks.len()
+            ),
+        }
+    }
 }
 
 fn variant_label(height: Option<u32>, frame_rate: Option<f64>, bandwidth: Option<u64>) -> String {
@@ -1089,7 +1115,7 @@ fn dash_track(m: &DashManifest, rep_id: &str, name: &'static str) -> Result<Trac
             }
         }
     }
-    Ok(Track { name, chunks, headers: HashMap::new() })
+    Ok(Track { name, chunks, headers: HashMap::new(), source: None })
 }
 
 // =====================================================================================
@@ -1230,7 +1256,7 @@ async fn resolve_tracks(
                 if !pl.ended {
                     return Err(live_err());
                 }
-                return Ok(vec![Track { name: "video", chunks: pl.chunks, headers: HashMap::new() }]);
+                return Ok(vec![Track { name: "video", chunks: pl.chunks, headers: HashMap::new(), source: None }]);
             }
             let master = parse_hls_master(&body, &final_url)?;
             if master.drm {
@@ -1270,7 +1296,7 @@ async fn resolve_tracks(
                 if !pl.ended {
                     return Err(live_err());
                 }
-                tracks.push(Track { name, chunks: pl.chunks, headers: HashMap::new() });
+                tracks.push(Track { name, chunks: pl.chunks, headers: HashMap::new(), source: None });
             }
             Ok(tracks)
         }
@@ -1331,6 +1357,37 @@ struct Shared<'a> {
 
 fn chunk_path(work_dir: &Path, track: &Track, index: usize) -> PathBuf {
     work_dir.join(format!("{}_{index:06}.bin", track.name))
+}
+
+/// Make sure chunks already in `work_dir` belong to the format `track` now uses, deleting them
+/// if not. `requested_id` is the format id saved before this extraction; it vouches for chunks
+/// written by versions that didn't record their source.
+fn discard_stale_chunks(work_dir: &Path, track: &Track, requested_id: Option<&str>) -> Result<()> {
+    let Some(source) = &track.source else { return Ok(()) };
+    let marker = work_dir.join(format!("{}.source", track.name));
+    let same = match std::fs::read_to_string(&marker) {
+        Ok(saved) => saved == source.fingerprint,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            requested_id == Some(source.format_id.as_str())
+        }
+        Err(_) => false,
+    };
+    if !same {
+        let prefix = format!("{}_", track.name);
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(work_dir).map_err(io_err)? {
+            let entry = entry.map_err(io_err)?;
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                std::fs::remove_file(entry.path()).map_err(io_err)?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            warn!(track = track.name, format = %source.format_id, removed, "Format changed since the last run; downloading this track again");
+        }
+    }
+    // Written only after stale chunks are gone, so a crash in between can't vouch for them.
+    std::fs::write(&marker, &source.fingerprint).map_err(io_err)
 }
 
 fn io_err(e: std::io::Error) -> LinuxDmError {
@@ -1831,6 +1888,13 @@ pub async fn run_stream_download(
     safe_destination_path(Path::new(&dl.save_dir), &dl.file_name)?;
     let work_dir = dl.stream_work_dir();
     std::fs::create_dir_all(&work_dir)?;
+    for track in &tracks {
+        let requested = dl.stream.as_ref().and_then(|s| match track.name {
+            "audio" => s.audio_id.as_deref(),
+            _ => s.video_id.as_deref(),
+        });
+        discard_stale_chunks(&work_dir, track, requested)?;
+    }
 
     dl.stream = Some(spec);
     dl.status = DownloadStatus::Downloading;
@@ -2270,6 +2334,7 @@ mod tests {
                 })
                 .collect(),
             headers: HashMap::new(),
+            source: None,
         };
         for (i, bytes) in chunks_data.iter().enumerate() {
             std::fs::write(chunk_path(dir.path(), &track, i), bytes).unwrap();
