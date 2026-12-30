@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
+/// Serializes tests that mutate process-wide `LINUXDM_YTDLP`.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone)]
 struct Cdn {
     root: PathBuf,
@@ -95,6 +98,7 @@ fn probe_streams(path: &Path) -> (Vec<String>, Option<u64>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn page_download_through_ytdlp_formats() {
+    let _env_guard = ENV_LOCK.lock().await;
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         eprintln!("ffmpeg not installed; skipping");
         return;
@@ -213,13 +217,115 @@ async fn page_download_through_ytdlp_formats() {
         "video fetched in parallel byte-range chunks"
     );
     assert!(cdn.violations.lock().unwrap().is_empty(), "{:?}", cdn.violations.lock().unwrap());
-    // Extraction ran again for the download itself (fresh URLs every start).
-    assert!(std::fs::read_to_string(&log).unwrap().matches("ARGS").count() >= 2);
+    // Download reused the fresh probe extraction cache instead of running yt-dlp twice.
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().matches("ARGS").count(),
+        1,
+        "probe + immediate download should reuse cached extraction"
+    );
+
+    // Clearing the cache forces a fresh extraction (e.g. after TTL expiry or CDN 403).
+    mgr.clear_extraction_cache();
+    let _ = mgr
+        .probe_stream(page, None, Some(cookies), None, HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().matches("ARGS").count(),
+        2,
+        "re-extraction should run after cache clear"
+    );
 
     // No yt-dlp installed: a clear message.
     std::env::set_var("LINUXDM_YTDLP", tools.path().join("missing"));
     let err = mgr.probe_stream(page, None, None, None, HashMap::new()).await.unwrap_err();
     assert!(err.to_string().contains("Install yt-dlp"), "{err}");
+    std::env::remove_var("LINUXDM_YTDLP");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extraction_cache_coalesces_concurrent_requests_and_applies_youtube_skip() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let tools = tempfile::tempdir().unwrap();
+    let log = tools.path().join("coalesce.log");
+    let json = serde_json::json!({
+        "title": "YT Fast Video",
+        "duration": 60.0,
+        "webpage_url": "https://www.youtube.com/watch?v=YE7VzlLtp-4",
+        "formats": [
+            {"format_id": "140", "url": "https://cdn.example/a140", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 128, "filesize": 1000},
+            {"format_id": "137", "url": "https://cdn.example/v137", "protocol": "https", "vcodec": "avc1", "acodec": "none", "height": 1080, "width": 1920, "fps": 30, "tbr": 4000, "filesize": 50000}
+        ]
+    });
+    let script = tools.path().join("yt-dlp");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 0.15\necho \"ARGS $*\" >> '{log}'\ncat <<'JSON'\n{json}\nJSON\n",
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("LINUXDM_YTDLP", &script);
+
+    let out = tempfile::tempdir().unwrap();
+    let db = Database::open(&out.path().join("db.sqlite")).unwrap();
+    let mgr = DownloadManager::new(db).unwrap();
+    let yt_url = "https://www.youtube.com/watch?v=YE7VzlLtp-4";
+
+    let (r1, r2) = tokio::join!(
+        mgr.probe_stream(yt_url, None, None, None, HashMap::new()),
+        mgr.probe_stream(yt_url, None, None, None, HashMap::new()),
+    );
+    assert_eq!(r1.unwrap().title.as_deref(), Some("YT Fast Video"));
+    assert_eq!(r2.unwrap().title.as_deref(), Some("YT Fast Video"));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("ARGS").count(), 1, "concurrent probes must coalesce: {calls}");
+    assert!(
+        calls.contains("youtube:skip=hls,dash,translated_subs"),
+        "YouTube extraction should pass skip=hls,dash,translated_subs: {calls}"
+    );
+    std::env::remove_var("LINUXDM_YTDLP");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_url_short_circuits_html_without_second_get() {
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let get_hits_clone = get_hits.clone();
+    let app = Router::new().route(
+        "/watch",
+        axum::routing::head(|| async {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CONTENT_LENGTH, "0")
+                .body(Body::empty())
+                .unwrap()
+        })
+        .get(move || {
+            let hits = get_hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .body(Body::from("<html></html>"))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let probe = linuxdm_core::probe::probe_url(&client, &format!("http://{addr}/watch"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(probe.mime.as_deref(), Some("text/html"));
+    assert_eq!(get_hits.load(Ordering::Relaxed), 0, "HTML HEAD probe must not trigger a second GET");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -280,4 +386,83 @@ async fn managed_ytdlp_installer_verifies_sha256_and_executes() {
         .unwrap_err();
     assert!(err.to_string().to_lowercase().contains("checksum"), "{err}");
     assert!(!bad_dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_ytdlp_onedir_bundle_installer_verifies_sha256_and_extracts() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let release_dir = tempfile::tempdir().unwrap();
+    let zip_path = release_dir.path().join("yt-dlp_linux.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        zw.start_file("yt-dlp_linux", opts).unwrap();
+        zw.write_all(b"#!/bin/sh\necho '2026.12.20'\n").unwrap();
+        zw.start_file("_internal/readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"bundle payload").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_bytes = std::fs::read(&zip_path).unwrap();
+    let good_hash = hex::encode(Sha256::digest(&zip_bytes));
+    std::fs::write(
+        release_dir.path().join("SHA2-256SUMS"),
+        format!("{good_hash}  yt-dlp_linux.zip\n"),
+    )
+    .unwrap();
+
+    let root = release_dir.path().to_path_buf();
+    let app = Router::new().route(
+        "/:name",
+        axum::routing::get(move |AxPath(name): AxPath<String>| {
+            let root = root.clone();
+            async move {
+                match std::fs::read(root.join(&name)) {
+                    Ok(bytes) => Response::builder().status(StatusCode::OK).body(Body::from(bytes)).unwrap(),
+                    Err(_) => Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap(),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let install_dir = tempfile::tempdir().unwrap();
+    let bundle_dir = install_dir.path().join("yt-dlp-bundle");
+    let base = format!("http://{addr}");
+
+    let (exe, version) = linuxdm_core::extract::install_ytdlp_bundle_from_base_url(
+        &client,
+        &base,
+        &bundle_dir,
+        "yt-dlp_linux.zip",
+    )
+    .await
+    .unwrap();
+    assert_eq!(version, "2026.12.20");
+    assert!(exe.is_file());
+    assert!(bundle_dir.join("_internal/readme.txt").is_file());
+
+    // Tampered checksum rejected before extraction.
+    std::fs::write(
+        release_dir.path().join("SHA2-256SUMS"),
+        format!("{}  yt-dlp_linux.zip\n", "0".repeat(64)),
+    )
+    .unwrap();
+    let bad_dir = install_dir.path().join("yt-dlp-bundle-bad");
+    let err = linuxdm_core::extract::install_ytdlp_bundle_from_base_url(
+        &client,
+        &base,
+        &bad_dir,
+        "yt-dlp_linux.zip",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("checksum"), "{err}");
+    assert!(!bad_dir.exists());
 }

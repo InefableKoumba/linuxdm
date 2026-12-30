@@ -25,6 +25,41 @@ function looksLikeStream(url: string, mime?: string | null): boolean {
   }
 }
 
+/** Well-known web-video pages that should skip HTTP file probing and go straight to extraction. */
+function looksLikeVideoPage(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const path = u.pathname;
+    if (
+      host === "youtube.com" ||
+      host === "m.youtube.com" ||
+      host === "music.youtube.com" ||
+      host === "youtube-nocookie.com"
+    ) {
+      return (
+        (path === "/watch" && u.searchParams.has("v")) ||
+        path.startsWith("/shorts/") ||
+        path.startsWith("/live/") ||
+        path.startsWith("/embed/") ||
+        path.startsWith("/v/")
+      );
+    }
+    if (host === "youtu.be") return path.length > 1;
+    if (host === "vimeo.com") return /^\/\d+/.test(path);
+    if (host === "twitch.tv") return path.startsWith("/videos/");
+    if (host === "clips.twitch.tv") return path.length > 1;
+    if (host === "dailymotion.com") return path.startsWith("/video/");
+    if (host === "dai.ly") return path.length > 1;
+    if (host === "tiktok.com" || host === "m.tiktok.com") return /\/video\/\d+/.test(path);
+    if (host === "bilibili.com") return path.startsWith("/video/");
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function variantDetails(v: StreamVariant): string {
   const parts: string[] = [];
   if (v.width && v.height) parts.push(`${v.width}×${v.height}`);
@@ -120,13 +155,17 @@ export function NewDownloadModal({
       setStreamInfo(info);
       setProbe(null);
       const wanted = initialRequest?.stream;
-      const idx = wanted
+      let idx = wanted
         ? info.variants.findIndex(
             (v) =>
               v.video_id === (wanted.video_id ?? null) &&
               v.audio_id === (wanted.audio_id ?? null),
           )
         : -1;
+      if (idx < 0 && wanted?.label) {
+        const wantedLabel = wanted.label.toLowerCase();
+        idx = info.variants.findIndex((v) => v.label.toLowerCase() === wantedLabel);
+      }
       setVariantIdx(idx >= 0 ? idx : 0);
       if (info.title) setFileName((cur) => cur || info.title || "");
       return true;
@@ -139,9 +178,10 @@ export function NewDownloadModal({
   };
 
   const handleProbe = async () => {
-    if (!url.trim()) return;
-    if (looksLikeStream(url.trim())) {
-      await loadStream(url.trim());
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (looksLikeStream(trimmed) || looksLikeVideoPage(trimmed)) {
+      await loadStream(trimmed);
       return;
     }
     setStreamInfo(null);
@@ -149,19 +189,19 @@ export function NewDownloadModal({
     setError(null);
     try {
       const res = await api.probeUrl(
-        url.trim(),
+        trimmed,
         initialRequest?.referrer,
         initialRequest?.cookies,
         initialRequest?.user_agent,
       );
-      if (looksLikeStream(res.final_url, res.mime)) {
+      if (looksLikeStream(res.final_url, res.mime) || looksLikeVideoPage(res.final_url)) {
         setProbing(false);
-        await loadStream(url.trim());
+        await loadStream(trimmed);
         return;
       }
       if ((res.mime ?? "").startsWith("text/html")) {
         setProbing(false);
-        if (await loadStream(url.trim(), true)) return;
+        if (await loadStream(trimmed, true)) return;
         setProbing(true);
       }
       setProbe(res);
@@ -185,6 +225,12 @@ export function NewDownloadModal({
       setError("This stream cannot be downloaded.");
       return;
     }
+    const preservedStream =
+      !streamInfo &&
+      initialRequest?.stream &&
+      url.trim() === (initialRequest.url ?? "").trim()
+        ? initialRequest.stream
+        : null;
     setSubmitting(true);
     setError(null);
     try {
@@ -211,9 +257,9 @@ export function NewDownloadModal({
                 audio_id: variant.audio_id,
                 label: variant.label,
               }
-            : null,
+            : preservedStream,
       };
-      if (streamInfo) {
+      if (streamInfo || preservedStream) {
         req.final_url = null;
         req.file_size = null;
         req.mime = null;
@@ -303,6 +349,19 @@ export function NewDownloadModal({
                 {probe.resumable
                   ? "Multi-connection HTTP Range supported"
                   : "Single connection only (resume not supported)"}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {!streamInfo && probing && initialRequest?.stream && (
+          <div className="field full">
+            <div className="notice-box info">
+              <Info size={15} aria-hidden="true" />
+              <span>
+                Selected quality:{" "}
+                <strong>{initialRequest.stream.label ?? "Best available"}</strong> — loading full
+                quality list…
               </span>
             </div>
           </div>

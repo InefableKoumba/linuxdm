@@ -75,23 +75,14 @@ async function download(
   }
 }
 
-async function loadQualities(
+function renderStreamInfo(
   tabId: number,
   url: string,
   name: string,
+  info: StreamInfo,
   container: HTMLElement,
-): Promise<void> {
-  if (!hasChromeRuntime) return;
-  container.replaceChildren(el("div", "muted", "Loading qualities…"));
-  const resp = (await chrome.runtime.sendMessage({ type: "LINUXDM_PROBE_STREAM", tabId, url })) as
-    | { ok: boolean; stream?: StreamInfo; error?: string }
-    | undefined;
+): void {
   container.replaceChildren();
-  const info = resp?.stream;
-  if (!resp?.ok || !info) {
-    container.append(el("div", "warn", resp?.error ?? "Could not read the stream."));
-    return;
-  }
   if (info.drm_protected) {
     container.append(el("div", "warn", "DRM-protected — LinuxDM does not download protected media."));
     return;
@@ -124,13 +115,38 @@ async function loadQualities(
   }
 }
 
+async function loadQualities(
+  tabId: number,
+  url: string,
+  name: string,
+  container: HTMLElement,
+): Promise<void> {
+  if (!hasChromeRuntime) return;
+  container.replaceChildren(el("div", "muted", "Loading qualities…"));
+  const resp = (await chrome.runtime.sendMessage({ type: "LINUXDM_PROBE_STREAM", tabId, url })) as
+    | { ok: boolean; stream?: StreamInfo; error?: string }
+    | undefined;
+  const info = resp?.stream;
+  if (!resp?.ok || !info) {
+    container.replaceChildren(el("div", "warn", resp?.error ?? "Could not read the stream."));
+    return;
+  }
+  renderStreamInfo(tabId, url, name, info, container);
+}
+
 async function renderMedia(): Promise<void> {
   if (!hasChromeRuntime || !chrome.tabs?.query) return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.id === undefined) return;
   const tabId = tab.id;
   const resp = (await chrome.runtime.sendMessage({ type: "LINUXDM_GET_TAB_MEDIA", tabId })) as
-    | { ok: boolean; items: DetectedMedia[]; pageExtraction?: boolean; canInstallYtdlp?: boolean }
+    | {
+        ok: boolean;
+        items: DetectedMedia[];
+        youtubeStream?: StreamInfo;
+        pageExtraction?: boolean;
+        canInstallYtdlp?: boolean;
+      }
     | undefined;
   const items = resp?.items ?? [];
   const pageUrl = tab.url && /^https?:/.test(tab.url) ? tab.url : undefined;
@@ -142,16 +158,21 @@ async function renderMedia(): Promise<void> {
     const row = el("div", "media-item");
     const head = el("div", "media-head");
     head.append(el("span", "kind", "PAGE"));
-    const name = el("span", "media-name", tab.title || pageUrl);
+    const name = el("span", "media-name", resp?.youtubeStream?.title || tab.title || pageUrl);
     name.title = pageUrl;
     head.append(name);
     const body = el("div", "qualities");
-    const find = el("button", "quality", "Find videos on this page");
-    find.type = "button";
-    find.addEventListener("click", () =>
-      void loadQualities(tabId, pageUrl, tab.title || pageUrl, body),
-    );
-    body.append(find);
+    if (resp?.youtubeStream) {
+      renderStreamInfo(tabId, pageUrl, resp.youtubeStream.title || tab.title || pageUrl, resp.youtubeStream, body);
+      chrome.runtime.sendMessage({ type: "LINUXDM_WARM_STREAM", tabId, url: pageUrl }).catch(() => {});
+    } else {
+      const find = el("button", "quality", "Find videos on this page");
+      find.type = "button";
+      find.addEventListener("click", () =>
+        void loadQualities(tabId, pageUrl, tab.title || pageUrl, body),
+      );
+      body.append(find);
+    }
     row.append(head, body);
     mediaList.append(row);
   } else if (canInstall && pageUrl) {

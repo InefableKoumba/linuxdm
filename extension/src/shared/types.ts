@@ -118,6 +118,16 @@ export interface NativeProbeStreamMessage {
   headers: Record<string, string>;
 }
 
+export interface NativeWarmStreamMessage {
+  v: number;
+  type: "warm_stream";
+  url: string;
+  referrer?: string;
+  cookies?: string;
+  userAgent: string;
+  headers: Record<string, string>;
+}
+
 export interface NativeAddBatchMessage {
   v: number;
   type: "add_batch";
@@ -150,6 +160,8 @@ export interface NativeResponse {
   stream?: StreamInfo;
   /** ping: yt-dlp is installed, so videos can be read from web pages such as YouTube */
   ytdlpAvailable?: boolean;
+  /** ping: ffmpeg is available so adaptive video + audio formats can be merged */
+  ffmpegAvailable?: boolean;
 }
 
 export type HostConnectionState =

@@ -1,8 +1,10 @@
 import {
   classifyMediaResponse,
+  extractYoutubeVideoId,
   forwardableHeaders,
   headerValue,
   hlsMasterChildren,
+  parseYoutubePlayerResponse,
   responseSize,
   sortMedia,
   type DetectedMedia,
@@ -27,6 +29,8 @@ import {
   type NativePingMessage,
   type NativeProbeStreamMessage,
   type NativeResponse,
+  type NativeWarmStreamMessage,
+  type StreamInfo,
   type StreamSpec,
 } from "./shared/types";
 
@@ -63,7 +67,8 @@ async function sendToNativeHost(
     | NativeAddBatchMessage
     | NativePingMessage
     | NativeInstallYtdlpMessage
-    | NativeProbeStreamMessage,
+    | NativeProbeStreamMessage
+    | NativeWarmStreamMessage,
 ): Promise<{ response?: NativeResponse; errorText?: string }> {
   try {
     const response = (await chrome.runtime.sendNativeMessage(
@@ -83,27 +88,35 @@ const HOST_DISCONNECTED_CACHE_MS = 15 * 1000;
 interface HostCapabilities {
   connected: boolean;
   ytdlpAvailable: boolean;
+  ffmpegAvailable: boolean;
 }
 
-/** Whether LinuxDM is connected and whether yt-dlp is installed. Cached; pings when stale. */
+/** Whether LinuxDM is connected and whether yt-dlp/ffmpeg are installed. Cached; pings when stale. */
 async function hostCapabilities(): Promise<HostCapabilities> {
   const data = await chrome.storage.session.get(YTDLP_KEY).catch(() => ({}) as Record<string, unknown>);
-  const cached = data[YTDLP_KEY] as { connected?: boolean; available: boolean; at: number } | undefined;
+  const cached = data[YTDLP_KEY] as
+    | { connected?: boolean; available: boolean; ffmpegAvailable?: boolean; at: number }
+    | undefined;
   const maxAge = cached?.connected === false ? HOST_DISCONNECTED_CACHE_MS : YTDLP_CACHE_MS;
   if (cached && Date.now() - cached.at < maxAge) {
     return {
       connected: cached.connected ?? true,
       ytdlpAvailable: Boolean(cached.available),
+      ffmpegAvailable: cached.ffmpegAvailable ?? true,
     };
   }
   const conn = await checkHostConnection();
   if (conn.status !== "connected") {
-    return { connected: false, ytdlpAvailable: false };
+    return { connected: false, ytdlpAvailable: false, ffmpegAvailable: false };
   }
   const fresh = (await chrome.storage.session.get(YTDLP_KEY).catch(() => ({}) as Record<string, unknown>))[
     YTDLP_KEY
-  ] as { available: boolean } | undefined;
-  return { connected: true, ytdlpAvailable: Boolean(fresh?.available) };
+  ] as { available: boolean; ffmpegAvailable?: boolean } | undefined;
+  return {
+    connected: true,
+    ytdlpAvailable: Boolean(fresh?.available),
+    ffmpegAvailable: fresh?.ffmpegAvailable ?? true,
+  };
 }
 
 async function checkHostConnection(): Promise<HostConnectionState> {
@@ -115,7 +128,14 @@ async function checkHostConnection(): Promise<HostConnectionState> {
   if (response?.ok) {
     await updateBadge(true);
     await chrome.storage.session
-      .set({ [YTDLP_KEY]: { connected: true, available: Boolean(response.ytdlpAvailable), at: Date.now() } })
+      .set({
+        [YTDLP_KEY]: {
+          connected: true,
+          available: Boolean(response.ytdlpAvailable),
+          ffmpegAvailable: response.ffmpegAvailable ?? true,
+          at: Date.now(),
+        },
+      })
       .catch(() => {});
     return {
       status: "connected",
@@ -208,6 +228,8 @@ interface TabMedia {
   baseUrl?: string;
   /** True when any sub-frame reported an active/visible <video> element. */
   hasFrameVideo?: boolean;
+  /** Instant YouTube format info parsed from the tab's own playerResponse. */
+  youtubeStream?: { videoId: string; stream: StreamInfo };
 }
 
 interface CapturedRequestMeta {
@@ -218,10 +240,13 @@ interface CapturedRequestMeta {
 const MEDIA_KEY = "tabMedia";
 const MAX_MEDIA_PER_TAB = 40;
 const MAX_HIDDEN_PER_TAB = 500;
+const WARM_DEDUP_MS = 2 * 60 * 1000;
 let mediaLoad: Promise<Record<string, TabMedia>> | null = null;
 let mediaWrite: Promise<void> = Promise.resolve();
 /** requestId -> referrer + forwardable request headers captured in onSendHeaders */
 const requestMetaById = new Map<string, CapturedRequestMeta>();
+/** `${tabId}:${url}` -> timestamp of recent warm_stream request */
+const warmedStreams = new Map<string, number>();
 
 function stripHash(url: string): string {
   const hashIdx = url.indexOf("#");
@@ -254,6 +279,31 @@ async function getTabMedia(tabId: number): Promise<DetectedMedia[]> {
 async function getTabHasFrameVideo(tabId: number): Promise<boolean> {
   const state = await mediaState();
   return Boolean(state[tabId]?.hasFrameVideo);
+}
+
+async function getTabYoutubeStream(tabId: number, pageUrl?: string): Promise<StreamInfo | undefined> {
+  const state = await mediaState();
+  const cached = state[tabId]?.youtubeStream;
+  if (!cached) return undefined;
+  const targetUrl = pageUrl ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.url;
+  const vid = extractYoutubeVideoId(targetUrl);
+  if (!vid || cached.videoId !== vid) return undefined;
+  return cached.stream;
+}
+
+async function recordYoutubePlayerResponse(
+  tabId: number,
+  pageUrl: string,
+  raw: unknown,
+): Promise<void> {
+  const caps = await hostCapabilities();
+  const parsed = parseYoutubePlayerResponse(raw, pageUrl, caps.ffmpegAvailable);
+  if (!parsed) return;
+  const state = await mediaState();
+  const entry = (state[tabId] ??= { items: [], hidden: [] });
+  entry.baseUrl = stripHash(pageUrl);
+  entry.youtubeStream = parsed;
+  persistMedia(state);
 }
 
 async function updateTabMedia(
@@ -292,7 +342,10 @@ async function clearTabMedia(tabId: number, nextBaseUrl?: string): Promise<void>
     return;
   }
   if (nextBaseUrl) {
-    state[tabId] = { items: [], hidden: [], baseUrl: nextBaseUrl };
+    const nextVid = extractYoutubeVideoId(nextBaseUrl);
+    const keepYt =
+      nextVid && prev.youtubeStream?.videoId === nextVid ? prev.youtubeStream : undefined;
+    state[tabId] = { items: [], hidden: [], baseUrl: nextBaseUrl, youtubeStream: keepYt };
   } else {
     delete state[tabId];
   }
@@ -567,10 +620,49 @@ async function installYtdlpForTab(
   return { ok: false, error: response.message || errorText || "Could not install yt-dlp." };
 }
 
+async function warmStreamForTab(tabId: number, url: string): Promise<void> {
+  if (!isCapturableScheme(url)) return;
+  const key = `${tabId}:${stripHash(url)}`;
+  const now = Date.now();
+  const prev = warmedStreams.get(key);
+  if (prev && now - prev < WARM_DEDUP_MS) return;
+  warmedStreams.set(key, now);
+  if (warmedStreams.size > 100) {
+    const oldest = warmedStreams.keys().next().value;
+    if (oldest !== undefined) warmedStreams.delete(oldest);
+  }
+  const caps = await hostCapabilities();
+  if (!caps.connected || !caps.ytdlpAvailable) return;
+  const ctx = await mediaRequestContext(tabId, url);
+  await sendToNativeHost({
+    v: PROTOCOL_VERSION,
+    type: "warm_stream",
+    url,
+    referrer: ctx.referrer,
+    cookies: ctx.cookies,
+    userAgent: navigator.userAgent,
+    headers: ctx.headers,
+  });
+}
+
 async function probeStreamForTab(
   tabId: number,
   url: string,
 ): Promise<{ ok: boolean; stream?: NativeResponse["stream"]; error?: string }> {
+  // Fast path for YouTube: return qualities parsed from the tab's own playerResponse
+  // immediately (<20ms) while warming yt-dlp in the background for fast download start.
+  const ytVid = extractYoutubeVideoId(url);
+  if (ytVid) {
+    const [ytStream, caps] = await Promise.all([
+      getTabYoutubeStream(tabId, url),
+      hostCapabilities(),
+    ]);
+    if (ytStream && caps.connected && caps.ytdlpAvailable) {
+      void warmStreamForTab(tabId, url);
+      return { ok: true, stream: ytStream };
+    }
+  }
+
   const ctx = await mediaRequestContext(tabId, url);
   const kind = ctx.item?.kind === "hls" || ctx.item?.kind === "dash" ? ctx.item.kind : undefined;
   const { response, errorText } = await sendToNativeHost({
@@ -842,6 +934,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true });
         return;
       }
+      if (message?.type === "LINUXDM_REPORT_YT_PLAYER") {
+        const tabId = sender.tab?.id;
+        const pageUrl =
+          typeof message.pageUrl === "string" ? message.pageUrl : sender.tab?.url;
+        if (tabId !== undefined && pageUrl && message.data && typeof message.data === "object") {
+          await recordYoutubePlayerResponse(tabId, pageUrl, message.data);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (message?.type === "LINUXDM_WARM_STREAM") {
+        const tabId: number | undefined = message.tabId ?? sender.tab?.id;
+        if (tabId !== undefined && typeof message.url === "string") {
+          void warmStreamForTab(tabId, message.url);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
       if (message?.type === "LINUXDM_REPORT_MEDIA") {
         const tabId = sender.tab?.id;
         if (tabId !== undefined && typeof message.url === "string" && isCapturableScheme(message.url)) {
@@ -892,17 +1002,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message?.type === "LINUXDM_GET_TAB_MEDIA") {
         const tabId: number | undefined = message.tabId ?? sender.tab?.id;
         const rules = await loadRules();
-        const [items, hasFrameVideo, caps] = await Promise.all([
+        const [items, hasFrameVideo, youtubeStream, caps] = await Promise.all([
           tabId === undefined ? Promise.resolve([]) : getTabMedia(tabId),
           tabId === undefined ? Promise.resolve(false) : getTabHasFrameVideo(tabId),
+          tabId === undefined ? Promise.resolve(undefined) : getTabYoutubeStream(tabId),
           rules.enabled
             ? hostCapabilities()
-            : Promise.resolve({ connected: false, ytdlpAvailable: false }),
+            : Promise.resolve({ connected: false, ytdlpAvailable: false, ffmpegAvailable: false }),
         ]);
         sendResponse({
           ok: true,
           items,
           hasFrameVideo,
+          youtubeStream: rules.enabled && caps.ytdlpAvailable ? youtubeStream : undefined,
           showButton: rules.enabled && rules.showVideoButton,
           pageExtraction: rules.enabled && caps.ytdlpAvailable,
           canInstallYtdlp: rules.enabled && caps.connected && !caps.ytdlpAvailable,

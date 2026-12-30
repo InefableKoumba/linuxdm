@@ -257,6 +257,7 @@ pub struct RunDownloadContext {
     pub download_limiter: Arc<RateLimiter>,
     pub control_rx: watch::Receiver<ControlSignal>,
     pub progress_tx: broadcast::Sender<ProgressSnapshot>,
+    pub extraction_cache: Arc<crate::extract::ExtractionCache>,
 }
 
 /// Execute a single download to completion, pause, cancel, or error.

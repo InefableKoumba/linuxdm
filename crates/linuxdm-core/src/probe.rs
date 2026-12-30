@@ -122,6 +122,14 @@ pub async fn probe_url(
             if probe.size.is_some() && probe.resumable {
                 return Ok(probe);
             }
+            // HTML documents (e.g. video pages handed off to yt-dlp) do not benefit from a
+            // second `GET Range: bytes=0-0` round trip.
+            if probe.mime.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case("text/html")
+                    || m.eq_ignore_ascii_case("application/xhtml+xml")
+            }) {
+                return Ok(probe);
+            }
             result_from_head = Some(probe);
         } else if matches!(
             resp.status(),

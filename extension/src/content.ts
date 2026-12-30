@@ -28,7 +28,18 @@ document.addEventListener(
 window.addEventListener("message", (event: MessageEvent) => {
   if (event.source !== window) return;
   const data = event.data as Record<string, unknown> | null;
-  if (!data || data.__linuxdm !== "MEDIA_DETECTED" || typeof data.url !== "string") return;
+  if (!data) return;
+  if (data.__linuxdm === "YT_PLAYER_RESPONSE" && data.data && typeof data.data === "object") {
+    chrome.runtime
+      .sendMessage({
+        type: "LINUXDM_REPORT_YT_PLAYER",
+        pageUrl: typeof data.pageUrl === "string" ? data.pageUrl : location.href,
+        data: data.data,
+      })
+      .catch(() => {});
+    return;
+  }
+  if (data.__linuxdm !== "MEDIA_DETECTED" || typeof data.url !== "string") return;
   chrome.runtime
     .sendMessage({
       type: "LINUXDM_REPORT_MEDIA",
@@ -200,6 +211,7 @@ let pageExtraction = false;
 /** LinuxDM is connected and can auto-install its managed yt-dlp binary on first click. */
 let canInstallYtdlp = false;
 let lastHref = location.href;
+let warmedHref = "";
 let buttonDismissed = false;
 let uiHost: HTMLDivElement | null = null;
 let uiWrap: HTMLDivElement | null = null;
@@ -274,6 +286,7 @@ function positionButton(): void {
   rafPending = false;
   if (location.href !== lastHref) {
     lastHref = location.href;
+    warmedHref = "";
     buttonDismissed = false;
     probeCache.clear();
     closePanel();
@@ -374,6 +387,17 @@ function ensureButton(): void {
   uiCount = document.createElement("span");
   uiCount.className = "count";
   btn.append(mark, label, uiCount);
+  btn.addEventListener("pointerenter", () => {
+    if (
+      pageExtraction &&
+      mediaCount === 0 &&
+      warmedHref !== location.href &&
+      /^https?:/.test(location.href)
+    ) {
+      warmedHref = location.href;
+      chrome.runtime.sendMessage({ type: "LINUXDM_WARM_STREAM", url: location.href }).catch(() => {});
+    }
+  });
   btn.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -626,7 +650,7 @@ function updateMediaUi(
   frameVideo: boolean,
   allowInstallYtdlp: boolean,
 ): void {
-  if (count === 0) {
+  if (count === 0 && mediaCount > 0) {
     buttonDismissed = false;
     probeCache.clear();
     closePanel();

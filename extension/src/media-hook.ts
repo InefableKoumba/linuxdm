@@ -14,6 +14,132 @@
   const PEEK_BYTES = 1024;
   const decoder = new TextDecoder("utf-8", { fatal: false });
   const reported = new Set<string>();
+  const IS_YOUTUBE = /(^|\.)youtube\.com$|(^|\.)youtube-nocookie\.com$/i.test(location.hostname);
+  let lastYtSig = "";
+
+  function currentYoutubeVideoId(): string | null {
+    try {
+      const u = new URL(location.href);
+      if (u.pathname === "/watch") return u.searchParams.get("v");
+      for (const prefix of ["/shorts/", "/live/", "/embed/", "/v/"]) {
+        if (u.pathname.startsWith(prefix)) {
+          return u.pathname.slice(prefix.length).split("/")[0] || null;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function slimYoutubeFormats(list: unknown): Record<string, unknown>[] {
+    if (!Array.isArray(list)) return [];
+    const out: Record<string, unknown>[] = [];
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object") continue;
+      const f = raw as Record<string, unknown>;
+      if (typeof f.itag !== "number") continue;
+      const item: Record<string, unknown> = { itag: f.itag };
+      if (typeof f.mimeType === "string") item.mimeType = f.mimeType;
+      if (typeof f.width === "number") item.width = f.width;
+      if (typeof f.height === "number") item.height = f.height;
+      if (typeof f.fps === "number") item.fps = f.fps;
+      if (typeof f.bitrate === "number") item.bitrate = f.bitrate;
+      if (typeof f.averageBitrate === "number") item.averageBitrate = f.averageBitrate;
+      if (typeof f.contentLength === "string" || typeof f.contentLength === "number") {
+        item.contentLength = f.contentLength;
+      }
+      if (typeof f.qualityLabel === "string") item.qualityLabel = f.qualityLabel;
+      if (typeof f.isDrc === "boolean") item.isDrc = f.isDrc;
+      if (typeof f.xtags === "string") item.xtags = f.xtags;
+      if (Array.isArray(f.drmFamilies) && f.drmFamilies.length) item.drmFamilies = [true];
+      if (f.audioTrack && typeof f.audioTrack === "object") {
+        const at = f.audioTrack as Record<string, unknown>;
+        item.audioTrack = {
+          displayName: typeof at.displayName === "string" ? at.displayName : undefined,
+          id: typeof at.id === "string" ? at.id : undefined,
+          audioIsDefault: typeof at.audioIsDefault === "boolean" ? at.audioIsDefault : undefined,
+        };
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  function emitYoutubePlayerResponse(raw: unknown): void {
+    if (!IS_YOUTUBE || !raw || typeof raw !== "object") return;
+    const pr = raw as Record<string, unknown>;
+    const details = pr.videoDetails as Record<string, unknown> | undefined;
+    const sd = pr.streamingData as Record<string, unknown> | undefined;
+    const playability = pr.playabilityStatus as Record<string, unknown> | undefined;
+    const videoId = typeof details?.videoId === "string" ? details.videoId : null;
+    if (!videoId || !sd) return;
+    // Ignore preview/hover player calls that do not match the page's active video ID.
+    const pageVid = currentYoutubeVideoId();
+    if (pageVid && pageVid !== videoId) return;
+
+    const formats = slimYoutubeFormats(sd.formats);
+    const adaptiveFormats = slimYoutubeFormats(sd.adaptiveFormats);
+    const isLive = Boolean(details?.isLive);
+    const micro = pr.microformat as Record<string, unknown> | undefined;
+    const renderer = micro?.playerMicroformatRenderer as Record<string, unknown> | undefined;
+    const broadcast = renderer?.liveBroadcastDetails as Record<string, unknown> | undefined;
+    const isLiveNow = Boolean(broadcast?.isLiveNow);
+    if (!formats.length && !adaptiveFormats.length && !isLive && !isLiveNow) return;
+
+    const sig = `${videoId}:${formats.length}:${adaptiveFormats.length}:${isLive ? 1 : 0}`;
+    if (sig === lastYtSig) return;
+    lastYtSig = sig;
+
+    window.postMessage(
+      {
+        __linuxdm: "YT_PLAYER_RESPONSE",
+        pageUrl: location.href,
+        data: {
+          playabilityStatus: { status: playability?.status },
+          videoDetails: {
+            videoId,
+            title: typeof details?.title === "string" ? details.title : undefined,
+            lengthSeconds: details?.lengthSeconds,
+            isLive,
+          },
+          isLiveNow,
+          streamingData: { formats, adaptiveFormats },
+        },
+      },
+      "*",
+    );
+  }
+
+  function scanYoutubeGlobals(): void {
+    if (!IS_YOUTUBE) return;
+    try {
+      const player = document.getElementById("movie_player") as
+        | (HTMLElement & { getPlayerResponse?: () => unknown })
+        | null;
+      if (typeof player?.getPlayerResponse === "function") {
+        emitYoutubePlayerResponse(player.getPlayerResponse());
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const watch = document.querySelector("ytd-watch-flexy") as
+        | (Element & { playerData?: { playerResponse?: unknown } })
+        | null;
+      if (watch?.playerData?.playerResponse) {
+        emitYoutubePlayerResponse(watch.playerData.playerResponse);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const initial = (window as unknown as Record<string, unknown>).ytInitialPlayerResponse;
+      if (initial) emitYoutubePlayerResponse(initial);
+    } catch {
+      // ignore
+    }
+  }
 
   const DROPPED_HEADERS = new Set([
     "host", "connection", "keep-alive", "content-length", "accept-encoding", "cookie",
@@ -165,6 +291,19 @@
           }
 
           const mime = resp.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+          // Capture YouTube SPA /youtubei/v1/player JSON for instant format listing.
+          if (IS_YOUTUBE && finalUrl.includes("/youtubei/v1/player") && mime?.includes("json")) {
+            try {
+              const jsonClone = resp.clone();
+              jsonClone
+                .json()
+                .then((data) => emitYoutubePlayerResponse(data))
+                .catch(() => {});
+            } catch {
+              // ignore
+            }
+            return;
+          }
           // Skip obvious binary assets unless URL hints at a playlist/manifest
           if (
             mime &&
@@ -274,6 +413,14 @@
 
             if (this.responseType === "" || this.responseType === "text") {
               if (typeof this.responseText === "string") {
+                if (IS_YOUTUBE && finalUrl.includes("/youtubei/v1/player")) {
+                  try {
+                    emitYoutubePlayerResponse(JSON.parse(this.responseText));
+                  } catch {
+                    // ignore
+                  }
+                  return;
+                }
                 inspectManifestText(finalUrl, this.responseText, meta.headers, mime);
               }
             } else if (this.responseType === "arraybuffer" && this.response instanceof ArrayBuffer) {
@@ -298,6 +445,7 @@
 
   // 3. Observe direct progressive <video>/<audio> elements (non-blob URLs)
   const checkMediaElement = (el: EventTarget | null) => {
+    if (IS_YOUTUBE) scanYoutubeGlobals();
     if (!(el instanceof HTMLMediaElement)) return;
     const src = el.currentSrc || el.src;
     if (!src || !isHttpUrl(src)) return;
@@ -305,4 +453,15 @@
   };
   document.addEventListener("loadedmetadata", (e) => checkMediaElement(e.target), true);
   document.addEventListener("play", (e) => checkMediaElement(e.target), true);
+
+  if (IS_YOUTUBE) {
+    document.addEventListener("DOMContentLoaded", scanYoutubeGlobals, { once: true });
+    window.addEventListener("yt-navigate-finish", () => {
+      lastYtSig = "";
+      scanYoutubeGlobals();
+      setTimeout(scanYoutubeGlobals, 300);
+    });
+    window.addEventListener("yt-page-data-updated", scanYoutubeGlobals);
+    if (document.readyState !== "loading") scanYoutubeGlobals();
+  }
 })();

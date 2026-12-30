@@ -160,6 +160,9 @@ pub struct IpcResponse {
     /// Reply to `ping`: whether yt-dlp is installed (web-page video extraction).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ytdlp_available: Option<bool>,
+    /// Reply to `ping`: whether ffmpeg is available (needed to merge separate video/audio tracks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_available: Option<bool>,
 }
 
 impl IpcResponse {
@@ -177,6 +180,7 @@ impl IpcResponse {
             message: None,
             stream: None,
             ytdlp_available: None,
+            ffmpeg_available: None,
         }
     }
 
@@ -194,6 +198,7 @@ impl IpcResponse {
             message: None,
             stream: None,
             ytdlp_available: None,
+            ffmpeg_available: None,
         }
     }
 
@@ -211,6 +216,7 @@ impl IpcResponse {
             message: None,
             stream: None,
             ytdlp_available: None,
+            ffmpeg_available: None,
         }
     }
 
@@ -228,6 +234,7 @@ impl IpcResponse {
             message: Some(message.into()),
             stream: None,
             ytdlp_available: None,
+            ffmpeg_available: None,
         }
     }
 }
@@ -463,6 +470,7 @@ pub async fn dispatch_ipc_bytes(
     match envelope.msg_type.as_str() {
         "ping" => IpcResponse {
             ytdlp_available: Some(crate::extract::find_ytdlp().is_some()),
+            ffmpeg_available: Some(crate::stream::find_ffmpeg().is_some()),
             ..IpcResponse::ok_ping(manager.total_speed_bps(), manager.active_count())
         },
 
@@ -521,6 +529,21 @@ pub async fn dispatch_ipc_bytes(
                 Ok(info) => IpcResponse { stream: Some(info), ..IpcResponse::ok_download(None) },
                 Err(e) => IpcResponse::err("STREAM_PROBE_FAILED", e.to_string()),
             }
+        }
+
+        // Fire-and-forget warm-up: start yt-dlp extraction in the background and reply immediately.
+        "warm_stream" => {
+            let payload: ProbeStreamPayload = match serde_json::from_value(envelope.payload) {
+                Ok(p) => p,
+                Err(e) => return IpcResponse::err("BAD_REQUEST", format!("Invalid warm_stream payload: {e}")),
+            };
+            manager.warm_page_extraction(
+                &payload.url,
+                payload.cookies.as_deref(),
+                payload.user_agent.as_deref(),
+                payload.headers,
+            );
+            IpcResponse::ok_download(None)
         }
 
         "install_ytdlp" => match manager.install_or_update_ytdlp().await {
@@ -582,7 +605,8 @@ pub async fn dispatch_ipc_bytes(
                 error: None,
                 message: None,
                 stream: None,
-            ytdlp_available: None,
+                ytdlp_available: None,
+                ffmpeg_available: None,
             },
             Err(e) => IpcResponse::err("INTERNAL", e.to_string()),
         },

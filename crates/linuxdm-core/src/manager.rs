@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::engine::{run_download, ControlSignal, RunDownloadContext};
 use crate::error::{LinuxDmError, Result};
+use crate::extract::ExtractionCache;
 use crate::filename::{classify_file, filename_from_url, resolve_filename_conflict, sanitize_filename};
 use crate::models::{
     AddDownloadRequest, AppSettings, BatchCapturePayload, Download, DownloadSecrets,
@@ -38,6 +39,8 @@ pub struct DownloadManager {
     progress_tx: broadcast::Sender<ProgressSnapshot>,
     /// Tracks scheduler trigger minute to avoid firing twice in the same minute
     last_schedule_tick: Mutex<HashMap<i64, String>>,
+    /// In-memory cache + in-flight coalescer for yt-dlp page extractions
+    extraction_cache: Arc<ExtractionCache>,
 }
 
 impl DownloadManager {
@@ -65,6 +68,7 @@ impl DownloadManager {
             events_tx,
             progress_tx,
             last_schedule_tick: Mutex::new(HashMap::new()),
+            extraction_cache: Arc::new(ExtractionCache::new()),
         });
 
         mgr.spawn_progress_forwarder();
@@ -216,7 +220,44 @@ impl DownloadManager {
             headers,
             auth: None,
         };
-        crate::extract::probe_media_with_hint(&client, &settings, url, kind_hint, referrer, Some(&sec)).await
+        crate::extract::probe_media_cached(
+            &client,
+            &settings,
+            url,
+            kind_hint,
+            referrer,
+            Some(&sec),
+            Some(&self.extraction_cache),
+        )
+        .await
+    }
+
+    /// Start warming yt-dlp extraction for a web page in the background (coalesced & cached).
+    pub fn warm_page_extraction(
+        &self,
+        url: &str,
+        cookies: Option<&str>,
+        user_agent: Option<&str>,
+        headers: HashMap<String, String>,
+    ) {
+        if detect_stream_kind(url, None).is_some() {
+            return;
+        }
+        let settings = self.get_settings();
+        let sec = DownloadSecrets {
+            download_id: 0,
+            cookies: cookies.map(String::from),
+            user_agent: user_agent.map(String::from),
+            headers,
+            auth: None,
+        };
+        self.extraction_cache
+            .warm_in_background(settings, url.to_string(), Some(sec));
+    }
+
+    /// Clear cached page extractions (e.g. for tests or manual refresh).
+    pub fn clear_extraction_cache(&self) {
+        self.extraction_cache.clear();
     }
 
     /// Inspect `yt-dlp`, JS runtime, and `ffmpeg` availability for web-page video extraction.
@@ -227,7 +268,9 @@ impl DownloadManager {
     /// Download (or update) LinuxDM's managed `yt-dlp` binary using current proxy settings.
     pub async fn install_or_update_ytdlp(&self) -> Result<crate::extract::YtdlpStatus> {
         let settings = self.get_settings();
-        crate::extract::install_or_update_ytdlp(&settings).await
+        let status = crate::extract::install_or_update_ytdlp(&settings).await?;
+        self.extraction_cache.clear();
+        Ok(status)
     }
 
     /// Add a new download to the database and optionally start/queue it.
@@ -724,6 +767,7 @@ impl DownloadManager {
             download_limiter,
             control_rx,
             progress_tx: self.progress_tx.clone(),
+            extraction_cache: self.extraction_cache.clone(),
         };
 
         self.rt_handle.spawn(async move {

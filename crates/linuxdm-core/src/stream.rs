@@ -1804,7 +1804,15 @@ pub async fn run_stream_download(
     // cookies and referrer belong to the page, not to the media CDN.
     let is_page = spec.kind == StreamKind::Page;
     let tracks = if is_page {
-        crate::extract::resolve_page_tracks(client, &ctx.settings, &manifest_url, &mut spec, secrets.as_ref()).await?
+        crate::extract::resolve_page_tracks_cached(
+            client,
+            &ctx.settings,
+            &manifest_url,
+            &mut spec,
+            secrets.as_ref(),
+            Some(&ctx.extraction_cache),
+        )
+        .await?
     } else {
         resolve_tracks(client, &manifest_url, &mut spec, referrer.as_deref(), secrets.as_ref()).await?
     };
@@ -1878,6 +1886,17 @@ pub async fn run_stream_download(
 
     let downloaded_now = shared.bytes.load(Ordering::Relaxed);
     if let Some(err) = shared.first_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if is_page
+            && matches!(
+                err,
+                LinuxDmError::HttpStatus {
+                    status: 403 | 410,
+                    ..
+                }
+            )
+        {
+            ctx.extraction_cache.invalidate_url(&manifest_url);
+        }
         let _ = ctx.db.update_download_progress(download_id, downloaded_now, None);
         return Err(err);
     }
